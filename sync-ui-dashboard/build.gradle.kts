@@ -41,7 +41,9 @@ dependencies {
     api(project(":sync-core"))
 
     val composeBom = platform(libs.androidx.compose.bom)
-    implementation(composeBom)
+    // api(): the api() Compose dependency below has no version of its own, so without the
+    // BOM in the published compile variant an app that has no BOM itself cannot resolve it.
+    api(composeBom)
     implementation(libs.androidx.compose.foundation)
     // api(): androidx.compose.ui.Modifier appears in SyncDashboardRoute's public
     // signature, so it belongs on consumers' compile classpath, not just runtime.
