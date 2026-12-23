@@ -12,6 +12,7 @@ import io.github.prathamesh2640.sync.core.engine.SyncEngineConfig
 import io.github.prathamesh2640.sync.core.model.SyncState
 import io.github.prathamesh2640.sync.core.result.SyncError
 import io.github.prathamesh2640.sync.core.result.SyncResult
+import io.github.prathamesh2640.sync.core.store.LocalSyncStore
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -88,6 +89,16 @@ class SyncRecoveryTest {
         resolver: ConflictResolver<TestNote>? = null,
         config: SyncEngineConfig = SyncEngineConfig {},
     ): SyncEngine = SyncEngine.create(server, config, store, resolver).also { engines += it }
+
+    /** The store as the engine sees it when the user acts between its read and its write. */
+    private fun storeInterruptedBy(userAction: suspend () -> Unit) = object : LocalSyncStore<TestNote> by store {
+        private var done = false
+
+        override suspend fun applyIfUnchanged(entity: TestNote, state: SyncState, expectedLastModified: Long?): Boolean {
+            if (!done) { done = true; userAction() }
+            return store.applyIfUnchanged(entity, state, expectedLastModified)
+        }
+    }
 
     private fun note(id: String = "a", lastModified: Long = now, title: String = "v1") = TestNote(id, title, lastModified)
     private suspend fun stateOf(id: String) = store.getMetadataByIds(listOf(id))[id]?.syncState
@@ -402,6 +413,95 @@ class SyncRecoveryTest {
         engine.triggerSync()
         assertEquals("sent back to the server, which had deleted it", "restored", server.pushed.single().title)
         assertNull(store.getTombstones().firstOrNull())
+    }
+
+    // --- known versions, races and reporting ------------------------------------
+
+    @Test
+    fun an_old_version_returned_again_after_an_empty_pull_is_not_a_conflict() = runBlocking {
+        val engine = newEngine()
+        server.remote = listOf(note())
+        engine.triggerSync()
+        server.remote = emptyList()
+        engine.triggerSync()
+
+        store.enqueue(note(lastModified = now + 1, title = "edited here"))
+        server.remote = listOf(note())
+        engine.triggerSync()
+
+        assertEquals(SyncState.SYNCED, stateOf("a"))
+        assertEquals("edited here", server.pushed.single().title)
+    }
+
+    @Test
+    fun new_remote_content_under_a_known_timestamp_reaches_the_resolver() = runBlocking {
+        val engine = newEngine(resolver = { local, remote -> local.copy(title = "${remote.title}+${local.title}") })
+        server.remote = listOf(note())
+        engine.triggerSync()
+
+        store.enqueue(note(lastModified = now + 1, title = "mine"))
+        server.remote = listOf(note(title = "merged elsewhere"))
+        engine.triggerSync()
+
+        assertEquals("merged elsewhere+mine", server.pushed.single().title)
+    }
+
+    @Test
+    fun an_edit_made_while_a_pull_is_applied_is_reconciled_not_overwritten() = runBlocking {
+        store.enqueue(note())
+        store.markSyncState("a", SyncState.SYNCED)
+        val racing = storeInterruptedBy { store.enqueue(note(lastModified = now + 2, title = "mine")) }
+        val engine = SyncEngine.create(server, SyncEngineConfig {}, racing, ConflictResolver { local, remote ->
+            local.copy(title = "${remote.title}+${local.title}")
+        }).also { engines += it }
+        server.remote = listOf(note(lastModified = now + 1, title = "theirs"))
+
+        engine.triggerSync()
+
+        assertEquals("both changes survive", "theirs+mine", server.pushed.single().title)
+        assertEquals("theirs+mine", store.getByIds(listOf("a"))["a"]?.title)
+        assertEquals(SyncState.SYNCED, stateOf("a"))
+    }
+
+    @Test
+    fun an_edit_made_while_a_conflict_is_resolved_is_kept() = runBlocking {
+        store.enqueue(note())
+        val racing = storeInterruptedBy { store.enqueue(note(lastModified = now + 2, title = "newest")) }
+        val engine = SyncEngine.create(server, SyncEngineConfig {}, racing, ConflictResolver { local, _ -> local })
+            .also { engines += it }
+        server.remote = listOf(note(lastModified = now + 1, title = "theirs"))
+
+        engine.triggerSync()
+
+        assertEquals("newest", server.pushed.single().title)
+        assertEquals("newest", store.getByIds(listOf("a"))["a"]?.title)
+    }
+
+    @Test
+    fun a_deletion_made_while_a_pull_is_applied_is_kept() = runBlocking {
+        store.enqueue(note())
+        store.markSyncState("a", SyncState.SYNCED)
+        clock = now + 5
+        val engine = SyncEngine.create(server, SyncEngineConfig {}, storeInterruptedBy { store.markDeleted("a") })
+            .also { engines += it }
+        server.remote = listOf(note(lastModified = now + 1, title = "theirs"))
+
+        engine.triggerSync()
+
+        assertEquals(listOf("a"), server.deleted)
+        assertNull(store.getByIds(listOf("a"))["a"])
+    }
+
+    @Test
+    fun a_failed_deletion_is_reported_ahead_of_a_conflict() = runBlocking {
+        store.enqueue(note("c"))
+        store.enqueue(note("d"))
+        store.markDeleted("d")
+        server.remote = listOf(note("c", lastModified = now + 1, title = "theirs"))
+        server.deleteResult = { NetworkResult.HttpError(503, "down") }
+
+        // SyncWorker does not retry a Failure that carries a conflict.
+        assertEquals(SyncResult.Failure(SyncError.HttpError(503)), newEngine().triggerSync())
     }
 
     private companion object {

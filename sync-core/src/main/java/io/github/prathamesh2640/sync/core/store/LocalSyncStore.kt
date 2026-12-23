@@ -137,9 +137,7 @@ public interface LocalSyncStore<T : SyncableEntity> {
     /**
      * Insert or replace [entities] in local storage.
      *
-     * This is the write path the engine uses when applying **pulled** remote
-     * changes (and reconciled conflict winners): the authoritative version from
-     * the server is persisted so the local store converges on it. Implementations
+     * The default [enqueue] and [applyIfUnchanged] write through this. Implementations
      * back this with the host DAO's own upsert (e.g. Room's `@Upsert`), so the
      * full entity — every column, not just the id/lastModified — is written.
      *
@@ -212,7 +210,7 @@ public interface LocalSyncStore<T : SyncableEntity> {
      *   pushed — the write-back applies only if the row hasn't changed since.
      */
     public suspend fun markSyncedIfUnchanged(id: String, lastModified: Long) {
-        if (getByIds(listOf(id))[id]?.lastModified == lastModified) markSyncState(id, SyncState.SYNCED)
+        if (isLiveAndUnchanged(id, lastModified)) markSyncState(id, SyncState.SYNCED)
     }
 
     /**
@@ -227,7 +225,41 @@ public interface LocalSyncStore<T : SyncableEntity> {
      * @param lastModified the [SyncableEntity.lastModified] value of the failed push.
      */
     public suspend fun markFailedIfUnchanged(id: String, lastModified: Long) {
-        if (getByIds(listOf(id))[id]?.lastModified == lastModified) markSyncState(id, SyncState.FAILED)
+        if (isLiveAndUnchanged(id, lastModified)) markSyncState(id, SyncState.FAILED)
+    }
+
+    private suspend fun isLiveAndUnchanged(id: String, lastModified: Long): Boolean =
+        getByIds(listOf(id))[id]?.lastModified == lastModified && getMetadataByIds(listOf(id))[id]?.isDeleted != true
+
+    /**
+     * Write [entity] and set its state to [state] — but only if the local row still has
+     * [expectedLastModified].
+     *
+     * The engine applies pulled changes and conflict winners through this. A host can edit
+     * or delete the row between the engine reading it and writing the result; an
+     * unconditional [upsert] would overwrite that edit. On `false` the engine reads the row
+     * again and reconciles again.
+     *
+     * If the row is gone but its [SyncMetadata] is still a tombstone, write the row and keep
+     * the tombstone, so that the deletion can still be confirmed.
+     *
+     * The default method checks and then writes, which narrows the window but does not
+     * close it. Override it with one transaction where the backing store supports that.
+     *
+     * @param entity the version to persist.
+     * @param state [SyncState.SYNCED] for a downloaded version, [SyncState.PENDING] for a
+     *   conflict winner that still has to be pushed.
+     * @param expectedLastModified the row's [SyncableEntity.lastModified] when the engine
+     *   read it, or `null` if there was no row.
+     * @return `false`, with nothing written, if the row was changed or deleted since.
+     */
+    public suspend fun applyIfUnchanged(entity: T, state: SyncState, expectedLastModified: Long?): Boolean {
+        val row = getByIds(listOf(entity.id))[entity.id]
+        val isDeleted = getMetadataByIds(listOf(entity.id))[entity.id]?.isDeleted == true
+        if (row?.lastModified != expectedLastModified || (row != null && isDeleted)) return false
+        upsert(listOf(entity))
+        if (!isDeleted) markSyncState(entity.id, state)
+        return true
     }
 
     /**
@@ -278,7 +310,9 @@ public interface LocalSyncStore<T : SyncableEntity> {
      * Mark the entity identified by [id] as a tombstone awaiting sync: sets
      * [SyncMetadata.isDeleted] = `true` and [SyncMetadata.syncState] =
      * [SyncState.PENDING] — an upsert, like [markSyncState]. Call this instead of
-     * setting a field when the host deletes a record locally.
+     * setting a field when the host deletes a record locally, and **do not delete the row
+     * yourself**: without it the deletion is never sent to the server. The engine removes
+     * the row once the server confirms.
      *
      * Implementations should also record *when* the deletion happened, because
      * [purgeExpiredTombstones] measures retention from it. `RoomSyncAdapter` does so by

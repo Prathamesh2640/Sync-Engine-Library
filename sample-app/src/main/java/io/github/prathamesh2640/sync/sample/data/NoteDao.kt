@@ -16,8 +16,7 @@ data class NoteWithState(
 )
 
 /**
- * Plain `@Dao` for [Note] — no generic supertype (a generic `@Dao` crashes Room's
- * KSP). `RoomSyncAdapter` is wired to [upsertAll] and [rawQuery]; it never reads
+ * Plain `@Dao` for [Note] — no generic supertype needed. `RoomSyncAdapter` is wired to [upsertAll] and [rawQuery]; it never reads
  * [NoteSyncMeta] through this DAO — its own raw SQL against `notes_sync_meta`
  * handles that (ADL-022). The read-only joins here are for the UI only.
  *
@@ -31,9 +30,6 @@ interface NoteDao {
 
     @Upsert
     suspend fun upsertAll(notes: List<Note>)
-
-    @Upsert
-    suspend fun upsert(note: Note)
 
     /** Backs `RoomSyncAdapter`'s state-scoped reads. */
     @RawQuery

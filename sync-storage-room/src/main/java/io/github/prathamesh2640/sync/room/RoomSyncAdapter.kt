@@ -103,7 +103,7 @@ import kotlinx.coroutines.withContext
  * @param rawQuery the host DAO's `@RawQuery` method (e.g. `db.noteDao()::rawQuery`)
  *   — maps a [SupportSQLiteQuery] to a list of entities.
  * @param upsert the host DAO's `@Upsert` method taking a list (e.g.
- *   `db.noteDao()::upsertAll`) — the engine calls it to persist pulled remote
+ *   `db.noteDao()::upsertAll`) — used to persist local edits, pulled remote
  *   changes and reconciled conflict winners. A full-entity write Room cannot
  *   express on a type parameter, so the concrete DAO supplies it (mirrors
  *   [rawQuery]).
@@ -299,6 +299,40 @@ public class RoomSyncAdapter<T : SyncableEntity> @JvmOverloads constructor(
             )
         }
         database.invalidationTracker.refreshVersionsAsync()
+    }
+
+    override suspend fun applyIfUnchanged(entity: T, state: SyncState, expectedLastModified: Long?): Boolean {
+        val written = database.withTransaction {
+            val db = database.openHelper.writableDatabase
+            var lastModified: Long? = null
+            var isDeleted = false
+            db.query(
+                SimpleSQLiteQuery(
+                    "SELECT t.$colModified, m.isDeleted FROM `$table` t " +
+                        "LEFT JOIN `$metaTable` m ON m.id = t.$colId WHERE t.$colId = ?",
+                    arrayOf<Any?>(entity.id),
+                ),
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    lastModified = cursor.getLong(0)
+                    isDeleted = cursor.getInt(1) != 0 // NULL (no metadata yet) reads as 0
+                }
+            }
+            if (lastModified != expectedLastModified || isDeleted) return@withTransaction false
+
+            upsert.invoke(listOf(entity))
+            db.execSQL(
+                "INSERT OR IGNORE INTO `$metaTable` (id, syncState, isDeleted) VALUES (?, ?, 0)",
+                arrayOf<Any?>(entity.id, state.name),
+            )
+            db.execSQL(
+                "UPDATE `$metaTable` SET syncState = ? WHERE id = ? AND isDeleted = 0",
+                arrayOf<Any?>(state.name, entity.id),
+            )
+            true
+        }
+        if (written) database.invalidationTracker.refreshVersionsAsync()
+        return written
     }
 
     override suspend fun requeueFailed() {

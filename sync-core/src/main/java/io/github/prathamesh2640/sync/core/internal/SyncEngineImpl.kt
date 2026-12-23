@@ -69,8 +69,8 @@ import java.util.concurrent.atomic.AtomicLong
  *    `PENDING`, which the purge never touches. Either way the error is reported.
  * 4. **Purges** expired tombstones once per run (SEC-10 / GDPR).
  *
- * Without a [store] the engine is push-only and framework-free exactly as before —
- * steps 1, 3 and 4 are skipped because there is nowhere durable to pull into.
+ * Without a [store] steps 1, 3 and 4 are skipped, and only the internal [enqueue] can
+ * supply entities. That mode serves the tests; hosts always need a store.
  *
  * ### Concurrency & lifecycle guarantees
  * - **Single in-flight run** (SEC-11): [triggerSync] is guarded by [syncMutex];
@@ -149,17 +149,17 @@ internal class SyncEngineImpl<T : SyncableEntity>(
     private var failedRequeued = false
 
     /**
-     * Versions ([SyncableEntity.lastModified]) this instance has sent per id: the last
-     * accepted one plus any later attempt whose outcome is unknown. A pull returning
-     * one of them is the server echoing our own write, not a remote change.
+     * Versions this instance has sent per id: the last accepted one plus any later
+     * attempt whose outcome is unknown. A pull returning one of them is the server
+     * echoing our own write, not a remote change.
      *
      * ponytail: in-memory, so an echo arriving after a process restart still looks like
      * a conflict; persisting it needs a new column in the host's metadata table.
      */
-    private val pushedVersions = HashMap<String, Set<Long>>()
+    private val pushedVersions = HashMap<String, Set<Version>>()
 
-    /** Versions reconciled by the latest successful pull, so a re-delivery is recognised. */
-    private var pulledVersions: Map<String, Long> = emptyMap()
+    /** The last version reconciled by a pull per id, so a re-delivery is recognised. */
+    private val pulledVersions = HashMap<String, Version>()
 
     private val closed = AtomicBoolean(false)
 
@@ -280,9 +280,9 @@ internal class SyncEngineImpl<T : SyncableEntity>(
             store.purgeExpiredTombstones(config.tombstoneRetentionDays)
         }
 
-        // Push errors are surfaced before pull/conflict/delete errors for callers that
-        // inspect errors.first().
-        val errors = push.errors + pull.errors + deleteErrors
+        // Conflicts go last: a Failure carries only errors.first(), and a scheduler does not
+        // retry a conflict, so one listed first would hide a failure worth retrying.
+        val errors = (push.errors + pull.errors + deleteErrors).sortedBy { it is SyncError.ConflictUnresolvable }
         val syncedCount = push.syncedCount + pull.downloadedCount
 
         return finish(errors = errors, syncedCount = syncedCount, conflictCount = pull.conflictCount)
@@ -327,7 +327,7 @@ internal class SyncEngineImpl<T : SyncableEntity>(
 
         // Recorded before sending: a push whose response is lost may still have landed.
         for (entity in batch) {
-            pushedVersions[entity.id] = pushedVersions[entity.id].orEmpty() + entity.lastModified
+            pushedVersions[entity.id] = pushedVersions[entity.id].orEmpty() + entity.version()
         }
 
         // Push each item concurrently, capped at config.maxConcurrentPushes in flight.
@@ -345,12 +345,12 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         // A success clears any accumulated retry count for that id.
         successes.forEach { (entity, _) ->
             retryCounts.remove(entity.id)
-            pushedVersions[entity.id] = setOf(entity.lastModified)
+            pushedVersions[entity.id] = setOf(entity.version())
         }
 
         // Retry failed items on the next run — unless the server has now refused
-        // them more than maxRetries times in a row. Being offline, an outage or an
-        // expired login says nothing about the entity, so those do not count.
+        // them more than maxRetries times in a row. Being offline, an outage or a 401
+        // says nothing about the entity, so those do not count (see isTransient).
         val exhausted = HashSet<String>()
         failures.forEach { (entity, result) ->
             // remove + put moves the id to the back of the retry order.
@@ -436,15 +436,11 @@ internal class SyncEngineImpl<T : SyncableEntity>(
             is NetworkResult.Success -> result.data
             else -> return PullOutcome(downloadedCount = 0, conflictCount = 0, errors = listOf(result.toSyncError()))
         }
-        if (remote.isEmpty()) {
-            pulledVersions = emptyMap()
-            return PullOutcome.EMPTY
-        }
+        if (remote.isEmpty()) return PullOutcome.EMPTY
 
-        val downloads = ArrayList<T>(remote.size)
-        val winners = ArrayList<T>()
+        var downloaded = 0
+        var resolved = 0
         val conflictErrors = ArrayList<SyncError>()
-        val reconciled = HashMap<String, Long>()
         var maxSeen = pullSince.get()
         // Lowest lastModified among this batch's Unresolvable/Skip entities, if
         // any. maxSeen must never reach or pass it: `pull(since)` only returns
@@ -466,53 +462,49 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         val localMetas = store.getMetadataByIds(ids)
 
         for (entity in remote) {
-            val localEntity = localEntities[entity.id]
-            val localMeta = localMetas[entity.id]
-            when (val decision = reconcile(localEntity, localMeta, entity)) {
-                is Reconciliation.Apply -> {
-                    downloads += decision.winner
-                    reconciled[entity.id] = entity.lastModified
-                    maxSeen = maxOf(maxSeen, plausibleWatermark(entity.lastModified))
-                }
-                is Reconciliation.Resolved -> {
-                    winners += decision.winner
-                    reconciled[entity.id] = entity.lastModified
-                    maxSeen = maxOf(maxSeen, plausibleWatermark(entity.lastModified))
-                }
-                // Nothing to write: the local edit is newer and is pushed below.
-                Reconciliation.AlreadyKnown -> {
-                    reconciled[entity.id] = entity.lastModified
-                    maxSeen = maxOf(maxSeen, plausibleWatermark(entity.lastModified))
-                }
+            when (val decision = settle(store, entity, localEntities[entity.id], localMetas[entity.id])) {
                 is Reconciliation.Unresolvable -> {
                     store.markSyncState(entity.id, SyncState.CONFLICT)
                     conflictErrors += SyncError.ConflictUnresolvable(entity.id)
                     watermarkCeiling = minOf(watermarkCeiling, entity.lastModified)
                 }
                 Reconciliation.Skip -> watermarkCeiling = minOf(watermarkCeiling, entity.lastModified)
+                else -> {
+                    if (decision is Reconciliation.Apply) downloaded++
+                    if (decision is Reconciliation.Resolved) resolved++
+                    pulledVersions[entity.id] = entity.version()
+                    maxSeen = maxOf(maxSeen, plausibleWatermark(entity.lastModified))
+                }
             }
         }
         if (watermarkCeiling != Long.MAX_VALUE) {
             maxSeen = minOf(maxSeen, watermarkCeiling - 1).coerceAtLeast(0)
         }
 
-        if (downloads.isNotEmpty()) {
-            store.upsert(downloads)
-            for (entity in downloads) {
-                // The guarded form only updates; a first-time download has no row yet.
-                if (entity.id in localMetas) store.markSyncedIfUnchanged(entity.id, entity.lastModified)
-                else store.markSyncState(entity.id, SyncState.SYNCED)
-            }
-        }
-        if (winners.isNotEmpty()) {
-            store.upsert(winners)
-            for (entity in winners) store.markSyncState(entity.id, SyncState.PENDING)
-        }
-
-        pulledVersions = reconciled
         pullSince.set(maxSeen)
         store.setWatermark(maxSeen)
-        return PullOutcome(downloadedCount = downloads.size, conflictCount = winners.size, errors = conflictErrors)
+        return PullOutcome(downloadedCount = downloaded, conflictCount = resolved, errors = conflictErrors)
+    }
+
+    /**
+     * Reconcile [remote] and write the result, unless the host changed the row after it
+     * was read. Then the decision was made on stale data, so read again and decide again.
+     */
+    private suspend fun settle(store: LocalSyncStore<T>, remote: T, readEntity: T?, readMeta: SyncMetadata?): Reconciliation<T> {
+        var local = readEntity
+        var meta = readMeta
+        repeat(MAX_APPLY_ATTEMPTS) {
+            val decision = reconcile(local, meta, remote)
+            val written = when (decision) {
+                is Reconciliation.Apply -> store.applyIfUnchanged(decision.winner, SyncState.SYNCED, local?.lastModified)
+                is Reconciliation.Resolved -> store.applyIfUnchanged(decision.winner, SyncState.PENDING, local?.lastModified)
+                else -> true
+            }
+            if (written) return decision
+            local = store.getByIds(listOf(remote.id))[remote.id]
+            meta = store.getMetadataByIds(listOf(remote.id))[remote.id]
+        }
+        return Reconciliation.Skip // edited faster than we can settle it: the next pull asks again
     }
 
     /**
@@ -555,8 +547,15 @@ internal class SyncEngineImpl<T : SyncableEntity>(
     }
 
     private fun isKnownVersion(remote: T): Boolean =
-        pulledVersions[remote.id] == remote.lastModified ||
-            pushedVersions[remote.id]?.contains(remote.lastModified) == true
+        remote.version().let { it == pulledVersions[remote.id] || pushedVersions[remote.id]?.contains(it) == true }
+
+    /**
+     * Identifies one version of an entity. The content hash is needed because another
+     * device's merge can carry new content under a timestamp this device already knows.
+     */
+    private data class Version(val lastModified: Long, val contentHash: Int)
+
+    private fun T.version() = Version(lastModified, hashCode())
 
     private fun resolveConflict(local: T, remote: T): Reconciliation<T> {
         val resolver = this.resolver ?: return Reconciliation.Unresolvable
@@ -626,6 +625,7 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         if (confirmed.isNotEmpty()) {
             store.hardDelete(confirmed)
             pushedVersions.keys.removeAll(confirmed.toSet())
+            pulledVersions.keys.removeAll(confirmed.toSet())
         }
         for ((id, result) in stillDeleted) {
             if (result is NetworkResult.Success) {
@@ -645,7 +645,10 @@ internal class SyncEngineImpl<T : SyncableEntity>(
     private fun NetworkResult<*>.isTransient(): Boolean =
         this is NetworkResult.NetworkError || (this is NetworkResult.HttpError && code in TRANSIENT_HTTP_CODES)
 
-    /** A 4xx rejecting this request for good. 403 is left out: servers also use it for expired logins. */
+    /**
+     * A 4xx rejecting this request for good. 403 is ambiguous (forbidden, or an expired
+     * login on some servers): it uses up retries, but never lets a deletion be purged.
+     */
     private fun NetworkResult<*>.isRefusal(): Boolean =
         this is NetworkResult.HttpError && code in 400..499 && code != 403 && !isTransient()
 
@@ -744,6 +747,9 @@ internal class SyncEngineImpl<T : SyncableEntity>(
     }
 
     private companion object {
+        /** Each further attempt needs another host edit of the same row within the same instant. */
+        const val MAX_APPLY_ATTEMPTS = 3
+
         /** Unauthorized, timeout, too early, rate limited, and gateway or availability errors. */
         val TRANSIENT_HTTP_CODES = setOf(401, 408, 425, 429, 502, 503, 504)
     }

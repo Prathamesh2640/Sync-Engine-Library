@@ -320,4 +320,32 @@ class SyncEngineImplStoreTest {
         assertNull("nothing was pushed, so no state write", store.stateOf("a"))
         assertEquals(SyncState.SYNCED, engine.syncState.value)
     }
+
+    // --- LocalSyncStore default methods, as a custom store inherits them ----------
+
+    @Test
+    fun `default guarded writes leave a tombstone alone`() = runTest {
+        val store = FakeStore(listOf(note("a", lastModified = 1L)))
+        store.markDeleted("a") // this fake, like some custom stores, keeps lastModified
+
+        store.markFailedIfUnchanged("a", 1L)
+        val applied = store.applyIfUnchanged(note("a", lastModified = 2L), SyncState.SYNCED, 1L)
+
+        assertEquals("FAILED would let it be purged", SyncState.PENDING, store.currentState("a"))
+        assertEquals(false, applied)
+        assertEquals(1L, store.getByIds(listOf("a")).getValue("a").lastModified)
+    }
+
+    @Test
+    fun `default applyIfUnchanged writes only over the version that was read`() = runTest {
+        val store = FakeStore(listOf(note("a", lastModified = 2L)))
+
+        assertEquals(false, store.applyIfUnchanged(note("a", lastModified = 9L), SyncState.SYNCED, 1L))
+        assertEquals(2L, store.getByIds(listOf("a")).getValue("a").lastModified)
+
+        assertEquals(true, store.applyIfUnchanged(note("a", lastModified = 9L), SyncState.SYNCED, 2L))
+        assertEquals(true, store.applyIfUnchanged(note("new", lastModified = 9L), SyncState.SYNCED, null))
+        assertEquals(SyncState.SYNCED, store.currentState("a"))
+        assertEquals(SyncState.SYNCED, store.currentState("new"))
+    }
 }

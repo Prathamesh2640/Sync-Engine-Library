@@ -106,7 +106,6 @@ class NotesRepository(context: Context, private val scope: CoroutineScope) {
 
     /** Soft-delete (tombstone): the row stays until the server confirms deletion. */
     suspend fun deleteNote(note: Note) {
-        dao.upsert(note.copy(lastModified = System.currentTimeMillis()))
         store.markDeleted(note.id)
     }
 

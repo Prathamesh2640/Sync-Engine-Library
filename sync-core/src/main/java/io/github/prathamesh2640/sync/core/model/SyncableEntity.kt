@@ -22,6 +22,9 @@ package io.github.prathamesh2640.sync.core.model
  * ) : SyncableEntity
  * ```
  *
+ * Use a data class, or implement `equals`/`hashCode` over the content: the engine uses
+ * them to tell two versions of an entity apart.
+ *
  * ## Idempotency
  * [id] must be a UUID v4 generated client-side at creation time. It is used
  * as the idempotency key for all network requests, so it must be globally
@@ -30,9 +33,8 @@ package io.github.prathamesh2640.sync.core.model
  * ## Enqueueing for sync
  * Creating or updating a row is not, by itself, enough to sync it — there is no
  * column default doing that implicitly anymore. After every local insert/update
- * call `store.markSyncState(id, SyncState.PENDING)` (an upsert: it creates the
- * metadata row if one doesn't exist yet). For a local delete, call
- * `store.markDeleted(id)` instead of setting a field.
+ * call `store.enqueue(entity)`. For a local delete, call `store.markDeleted(id)` and
+ * leave the row in place.
  *
  * @see SyncState for the full state transition graph.
  */
