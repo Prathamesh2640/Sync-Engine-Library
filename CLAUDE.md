@@ -26,7 +26,7 @@ Run a single test class from the CLI with `--tests`, e.g.
 `./gradlew :sync-core:test --tests "*.SyncStateTest"`.
 
 There are **no instrumented tests** (`androidTest`) — by design. `:sync-storage-room`'s Room adapter and
-`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (199 tests)
+`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (208 tests)
 runs with no emulator, in `./gradlew test`. Don't add `androidTest` sources unless a future change
 genuinely requires a real device/emulator.
 
@@ -69,10 +69,11 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
   throws, returns `NetworkResult` (`Success`/`HttpError`/`NetworkError`/`UnknownError`).
   `:sync-network-retrofit`'s `RetrofitSyncAdapter` is a ready-made implementation that wraps host call
   references returning `retrofit2.Response` — it does not own a `Retrofit`/`OkHttpClient` instance.
-- **`LocalSyncStore<T>`** — the engine's persistence seam (`:sync-core`, framework-free). Optional; it
-  defaults to `null`, in which case the engine still queues and pushes entities via its internal
-  in-memory `SyncQueue`, but the pull, conflict-resolution, and tombstone-purge phases are all skipped
-  entirely — there is nowhere durable to pull into. `:sync-storage-room`'s `RoomSyncAdapter` is the
+- **`LocalSyncStore<T>`** — the engine's persistence seam (`:sync-core`, framework-free). The parameter
+  is nullable only for source compatibility: without a store a host has no way to queue anything, because
+  `SyncEngineImpl.enqueue` and the in-memory `SyncQueue` are internal and used by tests only. Pulled
+  versions are written through `applyIfUnchanged`, never a bare `upsert`, so that a user's edit made
+  during a pull is not overwritten. `:sync-storage-room`'s `RoomSyncAdapter` is the
   Room-backed implementation, backing `SyncMetadata` with a small host-created side table
   (`metadataTable` constructor param) — the host's own entity table stays untouched by sync-state
   columns. `syncState` still lives in exactly one place at a time (single-source storage; ADL-022
@@ -104,6 +105,9 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
 - Retries: connectivity errors and transient HTTP codes (401/408/425/429/502/503/504) never count towards
   `maxRetries`. A new engine instance returns `FAILED` rows to `PENDING` (`requeueFailed`). A tombstone is
   marked `FAILED`, so purgeable, only when the server refuses it; never make an outage purge a deletion.
+- A remote version counts as already known only if both `lastModified` and content hash match
+  (`SyncEngineImpl.Version`). Timestamp alone would discard another device's merge.
+- Errors in a result are ordered with conflicts last, because `SyncWorker` does not retry a conflict.
 - Cancelling the caller of `triggerSync()` cancels the run; the lock is released only when the run has
   actually ended.
 - The engine never throws across its public API for ordinary failures — outcomes are `SyncResult`/

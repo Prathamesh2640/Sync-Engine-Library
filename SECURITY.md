@@ -11,7 +11,6 @@ so we take security reports seriously and respond promptly.
 | Version | Supported |
 |---------|-----------|
 | `0.x`   | ✅ security fixes for the latest minor |
-| pre-`0.1.0` (unreleased) | ❌ not published |
 
 Once `1.0.0` ships, this table will list the two most recent minor versions as supported.
 

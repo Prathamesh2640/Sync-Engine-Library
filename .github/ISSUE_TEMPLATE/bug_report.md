@@ -10,7 +10,7 @@ assignees: ''
 e.g. `sync-core`, `sync-storage-room`, `sync-network-retrofit`, `sync-workmanager`, `sync-ui-dashboard`
 
 **SyncEngine version**
-e.g. `0.1.0`
+e.g. `0.3.0`
 
 **Describe the bug**
 A clear description of what's wrong and what you expected instead.

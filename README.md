@@ -50,17 +50,15 @@ Written in Kotlin. Built on Coroutines + Flow, Room, WorkManager, and Retrofit. 
 | Requirement | Version | Notes |
 |---|---|---|
 | **Android minSdk** | **24** (Android 7.0) | Covers ~99% of active devices |
-| **Android targetSdk / compileSdk** | 36 (Android 16) | No target-specific APIs used |
-| **Kotlin** | 2.2.x | Via AGP 9's built-in Kotlin; `kotlin-stdlib` 2.2.10 comes transitively through `sync-core` |
-| **Android Gradle Plugin** | 9.2.x (built-in Kotlin) | Works on AGP 8.x consumers too — the library ships pre-compiled AARs |
+| **Android compileSdk** | **36** (Android 16) or newer | Required: the AARs declare it as their minimum. Your `targetSdk` is up to you |
+| **Kotlin** | 2.1 or newer | Built with 2.2.10, whose `kotlin-stdlib` comes transitively. Kotlin 2.0 cannot read it |
+| **Android Gradle Plugin** | One that supports `compileSdk` 36 | Checked with AGP 9.2.1 (release build with R8) and AGP 8.13 with Kotlin 2.1.20 (compilation only) |
 | **JDK (build only)** | 17 | Runtime is Android; JDK only affects your build machine |
 | **Coroutines** | 1.8.1+ | Provided transitively |
 | **Room** | 2.7.1+ | Only if you use `:sync-storage-room` |
 | **Retrofit** | 2.11.0+ | Only if you use `:sync-network-retrofit` |
 | **WorkManager** | 2.10.0+ | Only if you use `:sync-workmanager` |
 | **Compose BOM** | 2024.10.00+ | Only if you use `:sync-ui-dashboard` |
-
-Ships as standard Android AARs — nothing about your host app's toolchain matters beyond the versions above.
 
 ---
 
@@ -149,7 +147,7 @@ data class Note(
 ) : SyncableEntity
 ```
 
-Creating or updating a row isn't enough by itself — call `store.enqueue(entity)` after every local insert/update (persists + marks `PENDING`; there's no column default doing this implicitly). For a delete, call `store.markDeleted(id)` instead: SyncEngine confirms the tombstone directly against the remote and hard-deletes the local row only after the server confirms it — the tombstone's content is never sent as a `push` upsert, so deletions are never lost while offline and never risk resurrecting the row on another device. Calling `enqueue` on an entity whose deletion isn't confirmed yet restores it. Always change `lastModified` when you edit an entity; it is how the engine tells versions apart.
+Creating or updating a row isn't enough by itself — call `store.enqueue(entity)` after every local insert/update (persists + marks `PENDING`; there's no column default doing this implicitly). For a delete, call `store.markDeleted(id)` instead and leave the row in place; if you delete it yourself, the server is never told: SyncEngine confirms the tombstone directly against the remote and hard-deletes the local row only after the server confirms it — the tombstone's content is never sent as a `push` upsert, so deletions are never lost while offline and never risk resurrecting the row on another device. Calling `enqueue` on an entity whose deletion isn't confirmed yet restores it. Always change `lastModified` when you edit an entity, and use a data class (or implement `equals`/`hashCode` over the content): that is how the engine tells versions apart.
 
 **Sync lifecycle.** Every entity moves through `PENDING → SYNCING → SYNCED`, with `FAILED` (retried next run) and `CONFLICT` (resolved by your `ConflictResolver` → `PENDING` → pushed back) branches. Beyond the single `syncState: StateFlow<SyncState>` enum, `engine.stats: StateFlow<SyncStats>` reports pending/failed/conflict counts (via `store.counts()`), the last run's timestamp, and its first error — updated once at the end of every `triggerSync()` run, not on every local write. This is what backs the debug dashboard with no host-side hand-counting.
 
@@ -182,7 +180,7 @@ Pass a resolver to `SyncEngine.create(..., resolver = ...)` to enable two-way sy
 
 The engine recognises its own pushes when the server returns them, but only within one process. After a restart, an entity you've edited again can meet an earlier version it had already pushed or pulled as `remote`. The Last-Write-Wins resolver above handles that correctly; Server-Wins would discard the newer edit.
 
-**Local storage.** By default the engine keeps its queue in memory — give it a `LocalSyncStore` for durability across process death:
+**Local storage.** Always pass a `LocalSyncStore`. It holds the queue of local changes, so an engine created without one has nothing to sync:
 
 ```kotlin
 interface LocalSyncStore<T : SyncableEntity> {
@@ -197,6 +195,7 @@ interface LocalSyncStore<T : SyncableEntity> {
     suspend fun enqueue(entity: T)                             // default: upsert(listOf(entity)) + markSyncState(id, PENDING)
     suspend fun markSyncedIfUnchanged(id: String, lastModified: Long)  // default: checks via getByIds, then marks SYNCED
     suspend fun markFailedIfUnchanged(id: String, lastModified: Long)  // default: checks via getByIds, then marks FAILED
+    suspend fun applyIfUnchanged(entity: T, state: SyncState, expectedLastModified: Long?): Boolean  // default: checks, then upsert + markSyncState
     suspend fun requeueFailed()                                 // default: no-op — FAILED (tombstones too) -> PENDING after a restart; override it
     suspend fun getWatermark(): Long                            // default: 0L — persisted pull watermark, opt-in
     suspend fun setWatermark(value: Long)                       // default: no-op
@@ -206,7 +205,7 @@ interface LocalSyncStore<T : SyncableEntity> {
 }
 ```
 
-`:sync-storage-room`'s `RoomSyncAdapter` is the Room-backed implementation. Your DAO is a **plain `@Dao`** (no generic base — Room's KSP can't codegen one) with a `@RawQuery` read and an `@Upsert` write; `RoomSyncAdapter` joins your table against a small host-created `notes_sync_meta` side table (`id`/`syncState`/`isDeleted` — always that shape, created via an explicit `Migration`, never `fallbackToDestructiveMigration()`). Room only runs a `Migration` when it opens an *existing* database at a lower version — a fresh install has no existing database, so `onCreate` builds straight from `@Entity` and the `Migration` never runs. Create the same table from **both** the `Migration` and a `RoomDatabase.Callback.onCreate`, or every fresh install throws `SQLiteException` on first sync:
+`:sync-storage-room`'s `RoomSyncAdapter` is the Room-backed implementation. Your DAO is a **plain `@Dao`** (no base type to extend) with a `@RawQuery` read and an `@Upsert` write; `RoomSyncAdapter` joins your table against a small host-created `notes_sync_meta` side table (`id`/`syncState`/`isDeleted` — always that shape, created via an explicit `Migration`, never `fallbackToDestructiveMigration()`). Room only runs a `Migration` when it opens an *existing* database at a lower version — a fresh install has no existing database, so `onCreate` builds straight from `@Entity` and the `Migration` never runs. Create the same table from **both** the `Migration` and a `RoomDatabase.Callback.onCreate`, or every fresh install throws `SQLiteException` on first sync:
 
 ```kotlin
 val store = RoomSyncAdapter<Note>(
@@ -225,6 +224,8 @@ Pass an optional trailing `watermarkTable` name to persist the pull watermark ac
 val scheduler = WorkManagerSyncScheduler(context, engineProvider = { engine })
 scheduler.schedulePeriodicSync()   // every 15 min (WorkManager's floor) by default, when online
 ```
+
+Create the engine and the scheduler in `Application.onCreate`. WorkManager can start your process without opening any screen, and a run that finds no registered engine fails without syncing.
 
 `intervalMinutes`, `networkRequirement` (`SyncNetworkRequirement`), and `backoffPolicy`/`backoffDelayMillis` (`SyncBackoffPolicy`) are all configurable — library-owned enums, no `androidx.work` type leaks into your code. More than one engine can run in the same process: give each scheduler its own `engineKey` and they schedule independently with no WorkManager unique-work-name collision.
 
@@ -279,26 +280,26 @@ store.enqueue(note)
 store.markDeleted(note.id)
 
 // 5. Release when done — cancels the engine's coroutine scope:
-engine.close()   // or: SyncEngine.create(adapter).use { it.triggerSync() }
+engine.close()
 ```
 
 ---
 
 ## Java interop
 
-Every public symbol is annotated so Java callers get idiomatic APIs — a `Builder` for `SyncEngineConfig`, static `SyncEngine.create(...)`. `suspend` functions need Kotlin coroutines interop (`kotlinx-coroutines-android`); most Java-first apps find it easiest to expose a thin Kotlin wrapper around `triggerSync()`. Nothing else to add for **ProGuard/R8** — every module ships a `consumer-rules.pro` that R8 merges automatically; your app's `proguard-rules.pro` needs no SyncEngine-specific keeps.
+Java callers get a `Builder` for `SyncEngineConfig`, a static `SyncEngine.create(...)`, and overloads for optional constructor parameters. `suspend` functions need Kotlin coroutines interop (`kotlinx-coroutines-android`); most Java-first apps find it easiest to expose a thin Kotlin wrapper around `triggerSync()`. Nothing else to add for **ProGuard/R8** — every module ships a `consumer-rules.pro` that R8 merges automatically; your app's `proguard-rules.pro` needs no SyncEngine-specific keeps.
 
 ---
 
 ## Testing your integration
 
-**199 automated tests** across all six modules, all JVM (no emulator required).
+**208 automated tests** across all six modules, all JVM (no emulator required).
 
 | Module | Tests | Where |
 |---|---|---|
-| `:sync-core` | 118 | JVM |
-| `:sync-storage-room` | 51 (Robolectric + real Room in-memory) | JVM |
-| `:sync-network-retrofit` | 7 (MockWebServer) | JVM |
+| `:sync-core` | 120 | JVM |
+| `:sync-storage-room` | 57 (Robolectric + real Room in-memory) | JVM |
+| `:sync-network-retrofit` | 8 (MockWebServer) | JVM |
 | `:sync-workmanager` | 9 (`WorkManagerTestInitHelper` + Robolectric) | JVM |
 | `:sync-ui-dashboard` | 6 | JVM |
 | `:sample-app` | 8 | JVM |

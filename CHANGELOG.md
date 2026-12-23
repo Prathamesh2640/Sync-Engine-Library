@@ -7,12 +7,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-23
+## [0.3.0] - 2026-12-24
 
 ### Added
 - `LocalSyncStore.markFailedIfUnchanged(id, lastModified)` and `LocalSyncStore.requeueFailed()`.
   Both have default implementations, so existing stores keep compiling. Custom stores should
   override `requeueFailed()`; without it, entities that failed before a restart stay `FAILED`.
+- `LocalSyncStore.applyIfUnchanged(entity, state, expectedLastModified)`, which the engine now uses
+  to write pulled changes and conflict winners. It has a default implementation; custom stores
+  should override it with a single transaction.
 
 ### Changed
 - A deletion the server does not confirm now appears in `SyncResult` and `stats.lastError`.
@@ -26,11 +29,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - Cancelling the caller of `triggerSync()` now stops the run. Previously the run carried on.
 - `RoomSyncAdapter.markDeleted` sets the row's `lastModified` to the deletion time.
 - `RoomSyncAdapter.enqueue` restores an entity whose deletion is not confirmed yet.
-- The default `LocalSyncStore.markSyncedIfUnchanged` now compares `lastModified` before writing.
+- The default `LocalSyncStore.markSyncedIfUnchanged` now compares `lastModified` before writing, and
+  leaves tombstones alone.
+- Errors in a `SyncResult` list unresolved conflicts last, so that a failure worth retrying is never
+  hidden behind one.
 
 ### Fixed
 - An edit whose push failed is synced after a process restart instead of staying `FAILED`.
 - An edit made while a push of the same entity is failing is no longer lost.
+- An edit or deletion made while a pull is being applied is no longer overwritten.
 - Deleting a record last edited more than `tombstoneRetentionDays` ago no longer drops the
   tombstone after one failed attempt. Retention counts from the deletion, and only a deletion
   the server refuses is ever purged.
@@ -38,6 +45,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   re-create a deleted record on the server or overwrite it during an unresolved conflict.
 - The server returning this device's own push, a version already pulled, or content identical to
   the local copy is no longer treated as a conflict.
+- `sync-ui-dashboard` can be resolved by an app that does not declare the Compose BOM itself.
+- `RetrofitSyncAdapter` reports a body that is not valid JSON as `UnknownError` with Gson, Moshi and
+  Jackson too, instead of `NetworkError`.
 - One deletion the server refuses no longer blocks the others in its batch.
 - Cancelling the caller of `triggerSync()` no longer lets a second run overlap the first.
 - Deletions left `FAILED` by 0.2.0 are sent again before they can be purged.
@@ -50,6 +60,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   signature file with no signing key present in that environment — now gated behind
   `project.hasProperty("signingInMemoryKey")`, so it still signs for the real Central publish
   (CI supplies the key) but no longer requires one locally/on JitPack.
+
+### Documentation
+- An engine needs a `LocalSyncStore` to sync anything; the docs wrongly described an in-memory queue.
+- Stated the real consumer requirements: `compileSdk` 36 and Kotlin 2.1 or newer.
 
 ## [0.2.0] - 2026-09-03
 

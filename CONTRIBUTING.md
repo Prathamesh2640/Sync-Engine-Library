@@ -80,7 +80,7 @@ Please read [`README.md`](README.md) and skim the module structure first. The li
    (`Added` / `Changed` / `Fixed` / `Removed` / `Security` / `Documentation`).
 6. **Run the local checks** before pushing:
    ```bash
-   ./gradlew testDebugUnitTest assembleDebug
+   ./gradlew test assembleDebug :sample-app:assembleRelease
    ```
 7. **Open the PR** against `main`. Fill in the PR template. Reference the Issue number if applicable
    (`Fixes #123`).
