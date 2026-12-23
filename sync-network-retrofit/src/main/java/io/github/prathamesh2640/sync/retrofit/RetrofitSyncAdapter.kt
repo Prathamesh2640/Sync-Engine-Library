@@ -114,9 +114,14 @@ public class RetrofitSyncAdapter<T : SyncableEntity> @JvmOverloads constructor(
      * Some converters report an unreadable body with an [IOException] subclass, which
      * would otherwise look like being offline. Matched by name to avoid depending on any
      * converter; `consumer-rules.pro` keeps these names in minified apps.
+     *
+     * Jackson also wraps a connection lost mid-body in its parse exception, so any other
+     * [IOException] among the causes means the transport failed.
      */
     private fun IOException.isParseError(): Boolean =
-        generateSequence<Class<*>>(javaClass) { it.superclass }.any { it.name in PARSE_ERRORS }
+        generateSequence<Throwable>(this) { it.cause }.filterIsInstance<IOException>().all { e ->
+            generateSequence<Class<*>>(e.javaClass) { it.superclass }.any { it.name in PARSE_ERRORS }
+        }
 
     /** Maps a resolved [Response] onto Success (via [onSuccess]) or HttpError. */
     private fun <B, R> mapResponse(response: Response<B>, onSuccess: (B?) -> R): NetworkResult<R> =

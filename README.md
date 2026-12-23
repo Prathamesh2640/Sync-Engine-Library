@@ -159,9 +159,10 @@ Creating or updating a row isn't enough by itself — call `store.enqueue(entity
 val adapter = RetrofitSyncAdapter<Note>(pushCall = api::push, pullCall = api::pull, deleteCall = api::delete)
 ```
 
-Your backend should follow two rules:
+Your backend should follow three rules:
 
 - **Filter `pull(since)` by when the server received a change, not by the entity's `lastModified`.** Otherwise an edit another device made offline and uploaded late can be skipped for good, especially with a persisted watermark. Allow a margin for clock differences between devices and server, because `since` comes from entity timestamps. Returning an entity twice is harmless.
+- **Return pushed content unchanged, or pass a resolver.** If the server alters a field, or the entity has local-only or array fields, a pushed version coming back after a newer local edit goes to your `ConflictResolver`; without one, the entity is left in `CONFLICT`.
 - **Make `delete` idempotent.** Return success for ids the server doesn't have; an entity created and deleted offline was never pushed.
 
 Auth headers, idempotency headers, and retry policy live on **your** `OkHttpClient` — the library is hands-off there.
@@ -293,13 +294,13 @@ Java callers get a `Builder` for `SyncEngineConfig`, a static `SyncEngine.create
 
 ## Testing your integration
 
-**208 automated tests** across all six modules, all JVM (no emulator required).
+**209 automated tests** across all six modules, all JVM (no emulator required).
 
 | Module | Tests | Where |
 |---|---|---|
 | `:sync-core` | 120 | JVM |
 | `:sync-storage-room` | 57 (Robolectric + real Room in-memory) | JVM |
-| `:sync-network-retrofit` | 8 (MockWebServer) | JVM |
+| `:sync-network-retrofit` | 9 (MockWebServer) | JVM |
 | `:sync-workmanager` | 9 (`WorkManagerTestInitHelper` + Robolectric) | JVM |
 | `:sync-ui-dashboard` | 6 | JVM |
 | `:sample-app` | 8 | JVM |

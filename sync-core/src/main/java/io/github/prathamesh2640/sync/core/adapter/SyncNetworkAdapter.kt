@@ -47,7 +47,10 @@ public interface SyncNetworkAdapter<T : SyncableEntity> {
      * long after making it; filtering on `lastModified` would skip that edit for every
      * device whose watermark has already moved past it. Allow a margin for differences
      * between the device and server clocks, since [since] comes from entity timestamps.
-     * Returning an entity more than once within one app process is harmless.
+     * Returning an entity more than once within one app process is harmless, if its content
+     * is unchanged. An entity whose content differs from what this device pushed (the server
+     * trimmed a field, or a local-only field is missing) goes to the [ConflictResolver] when
+     * it has been edited again since, because it could equally be another device's merge.
      *
      * Deletions made on other devices cannot be reported here: a pulled entity is always
      * live content.

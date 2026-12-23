@@ -1,5 +1,6 @@
 package io.github.prathamesh2640.sync.retrofit
 
+import com.google.gson.stream.MalformedJsonException
 import io.github.prathamesh2640.sync.core.adapter.NetworkResult
 import io.github.prathamesh2640.sync.core.model.SyncableEntity
 import kotlinx.coroutines.test.runTest
@@ -17,6 +18,7 @@ import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.Query
+import java.net.SocketTimeoutException
 
 /**
  * End-to-end tests for [RetrofitSyncAdapter] driven over real HTTP with
@@ -147,6 +149,21 @@ class RetrofitSyncAdapterTest {
         val result = adapter.pull(since = 0)
 
         assertTrue("got $result", result is NetworkResult.UnknownError)
+    }
+
+    @Test
+    fun a_connection_lost_while_parsing_maps_to_network_error() = runTest {
+        // Jackson wraps the socket error in its parse exception like this.
+        val wrapped = MalformedJsonException("mid-body").apply { initCause(SocketTimeoutException()) }
+        val adapter = RetrofitSyncAdapter<TestNote>(
+            pushCall = { throw wrapped },
+            pullCall = { throw wrapped },
+            deleteCall = { throw wrapped },
+        )
+
+        val result = adapter.pull(since = 0)
+
+        assertTrue("got $result", result is NetworkResult.NetworkError)
     }
 }
 

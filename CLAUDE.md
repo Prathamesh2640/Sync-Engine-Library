@@ -26,7 +26,7 @@ Run a single test class from the CLI with `--tests`, e.g.
 `./gradlew :sync-core:test --tests "*.SyncStateTest"`.
 
 There are **no instrumented tests** (`androidTest`) — by design. `:sync-storage-room`'s Room adapter and
-`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (208 tests)
+`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (209 tests)
 runs with no emulator, in `./gradlew test`. Don't add `androidTest` sources unless a future change
 genuinely requires a real device/emulator.
 
@@ -106,7 +106,8 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
   `maxRetries`. A new engine instance returns `FAILED` rows to `PENDING` (`requeueFailed`). A tombstone is
   marked `FAILED`, so purgeable, only when the server refuses it; never make an outage purge a deletion.
 - A remote version counts as already known only if both `lastModified` and content hash match
-  (`SyncEngineImpl.Version`). Timestamp alone would discard another device's merge.
+  (`SyncEngineImpl.Version`). Timestamp alone would discard another device's merge; the price is that a server altering
+  a pushed entity causes a resolver call.
 - Errors in a result are ordered with conflicts last, because `SyncWorker` does not retry a conflict.
 - Cancelling the caller of `triggerSync()` cancels the run; the lock is released only when the run has
   actually ended.

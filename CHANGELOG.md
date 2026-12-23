@@ -44,7 +44,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - A retry always sends the entity's current content. Previously a stale in-memory copy could
   re-create a deleted record on the server or overwrite it during an unresolved conflict.
 - The server returning this device's own push, a version already pulled, or content identical to
-  the local copy is no longer treated as a conflict.
+  the local copy is no longer treated as a conflict. A push the server altered still is, if the
+  entity has been edited again since.
 - `sync-ui-dashboard` can be resolved by an app that does not declare the Compose BOM itself.
 - `RetrofitSyncAdapter` reports a body that is not valid JSON as `UnknownError` with Gson, Moshi and
   Jackson too, instead of `NetworkError`.
