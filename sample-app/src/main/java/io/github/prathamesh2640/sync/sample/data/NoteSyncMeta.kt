@@ -6,7 +6,7 @@ import io.github.prathamesh2640.sync.core.model.SyncState
 
 /**
  * The `notes_sync_meta` side table [RoomSyncAdapter][io.github.prathamesh2640.sync.room.RoomSyncAdapter]
- * reads/writes via raw SQL (ADL-022 in the library's memory.md). Declared as a
+ * reads/writes via raw SQL. Declared as a
  * Room `@Entity` only so this app's own schema creates and migrates the table;
  * [NoteDao] never queries it through Room's typed write API, only read-only
  * `@Query` joins for the UI.

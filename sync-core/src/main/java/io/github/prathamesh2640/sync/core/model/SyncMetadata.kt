@@ -5,9 +5,9 @@ package io.github.prathamesh2640.sync.core.model
  *
  * Library-owned: hosts do not construct this directly in normal use — a
  * [io.github.prathamesh2640.sync.core.store.LocalSyncStore] implementation reads
- * and writes it (e.g. `RoomSyncAdapter` backs it with a small side table). See
- * ADL-022 in `memory.md` for why sync state lives here instead of as fields on
- * the host's own entity.
+ * and writes it (e.g. `RoomSyncAdapter` backs it with a small side table). Sync
+ * state lives here, not on the host's own entity, so adopting SyncEngine needs no
+ * change to an existing table.
  *
  * @property syncState this entity's current position in the sync lifecycle.
  * @property isDeleted `true` if this entity has been soft-deleted locally and is

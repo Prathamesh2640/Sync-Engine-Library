@@ -19,9 +19,12 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -49,21 +52,21 @@ import java.util.concurrent.atomic.AtomicLong
  *    changed remotely the [ConflictResolver] picks the winner, which is persisted
  *    `PENDING` so the push phase sends it back so both sides converge; a conflict
  *    with no resolver leaves the entity `CONFLICT`.
- * 2. **Pushes** the pending batch. It drains the in-memory [SyncQueue] (seeded
- *    from the [LocalSyncStore] when one is configured, including any conflict
- *    winners from step 1) and pushes each entity through the injected
- *    [SyncNetworkAdapter], at most [SyncEngineConfig.maxConcurrentPushes] at a time. Items are
- *    pushed inside a [supervisorScope] so one item's failure never cancels its
- *    siblings (F-08); a failed item is re-queued and written back as `FAILED`,
- *    and retried on subsequent runs up to [SyncEngineConfig.maxRetries]
- *    consecutive failures, after which it is left `FAILED` for good rather than
- *    retried forever.
+ * 2. **Pushes** the next batch (see [nextBatch]), read fresh from the
+ *    [LocalSyncStore] when one is configured and from the in-memory [SyncQueue]
+ *    otherwise. Each entity goes through the injected [SyncNetworkAdapter], at
+ *    most [SyncEngineConfig.maxConcurrentPushes] at a time. Items are pushed
+ *    inside a [supervisorScope] so one item's failure never cancels its siblings
+ *    (F-08); a failed item is written back as `FAILED` and retried on subsequent
+ *    runs. More than [SyncEngineConfig.maxRetries] consecutive failures leave it
+ *    `FAILED` until it is edited or a new engine instance starts; transient
+ *    failures (see [isTransient]) do not count.
  * 3. **Confirms deletions** (storage-backed engines only). A tombstone is never
  *    pushed as content — it is confirmed directly against
  *    [SyncNetworkAdapter.delete] and hard-deleted locally once the remote
- *    confirms it; a failed confirmation is left `FAILED` (not retried as content)
- *    so it can still be reclaimed by the purge step below if it never existed
- *    server-side in the first place.
+ *    confirms it. A confirmation the server refuses is left `FAILED` so the purge
+ *    step below can eventually reclaim it; after any other failure it stays
+ *    `PENDING`, which the purge never touches. Either way the error is reported.
  * 4. **Purges** expired tombstones once per run (SEC-10 / GDPR).
  *
  * Without a [store] the engine is push-only and framework-free exactly as before —
@@ -120,21 +123,43 @@ internal class SyncEngineImpl<T : SyncableEntity>(
     private val pushSemaphore = Semaphore(config.maxConcurrentPushes)
 
     /**
-     * Consecutive-failure count per entity id, since the last success. Only ever
-     * read/written from [pushPhase], which only runs while [syncMutex] is held, so
-     * no extra synchronisation is needed. Backs [SyncEngineConfig.maxRetries]: once
-     * an id's count exceeds the configured limit it is no longer re-queued and is
-     * left `FAILED` rather than retried forever.
+     * Ids awaiting a retry, mapped to how many counted failures each has had since
+     * its last success. Only touched while [syncMutex] is held, so it needs no
+     * further synchronisation. An id whose count exceeds
+     * [SyncEngineConfig.maxRetries] is dropped, which leaves the entity `FAILED`.
+     * Connectivity failures keep the id here without raising its count.
      *
-     * In-memory by design, like [pullSince]: it resets on process death, so a
-     * long-lived engine instance (e.g. reused across periodic WorkManager runs,
-     * as [io.github.prathamesh2640.sync.core.scheduler.SyncScheduler]
-     * implementations are expected to do) is what actually bounds the retries.
-     * A `FAILED` entity is not automatically resumed after a fresh process starts
-     * a new engine instance — it stays `FAILED` in the store until the host
-     * changes it back to `PENDING` (e.g. the user edits it again).
+     * Only ids are kept, never entities: the content is re-read from [store] on each
+     * attempt, so an entity edited, deleted or put in conflict since is never pushed
+     * from a stale copy. Insertion order is retry order.
+     *
+     * In-memory by design. [failedRequeued] is what recovers `FAILED` entities after
+     * a process restart, with a fresh retry budget.
      */
-    private val retryCounts = HashMap<String, Int>()
+    private val retryCounts = LinkedHashMap<String, Int>()
+
+    /**
+     * Counted failures per tombstone id, under the same rule as [retryCounts]. Past
+     * [SyncEngineConfig.maxRetries] the deletion is not sent again by this instance, so
+     * one that can never succeed neither blocks newer ones nor fails every later run.
+     */
+    private val deleteAttempts = HashMap<String, Int>()
+
+    /** Whether this instance has already returned earlier `FAILED` entities to `PENDING`. */
+    private var failedRequeued = false
+
+    /**
+     * Versions ([SyncableEntity.lastModified]) this instance has sent per id: the last
+     * accepted one plus any later attempt whose outcome is unknown. A pull returning
+     * one of them is the server echoing our own write, not a remote change.
+     *
+     * ponytail: in-memory, so an echo arriving after a process restart still looks like
+     * a conflict; persisting it needs a new column in the host's metadata table.
+     */
+    private val pushedVersions = HashMap<String, Set<Long>>()
+
+    /** Versions reconciled by the latest successful pull, so a re-delivery is recognised. */
+    private var pulledVersions: Map<String, Long> = emptyMap()
 
     private val closed = AtomicBoolean(false)
 
@@ -197,26 +222,38 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         // not a second sync. tryLock never suspends, so this stays cheap.
         if (!syncMutex.tryLock()) return SyncResult.Success(syncedCount = 0, conflictCount = 0)
 
+        // The run belongs to the engine's scope (so close() can cancel it) and holds the
+        // lock until it has really ended, including when it is cancelled before starting.
+        val run = engineScope.async { runGuarded() }
+        run.invokeOnCompletion { syncMutex.unlock() }
         return try {
-            // Run the batch on the engine's own scope so close() can cancel it.
-            engineScope.async { runOnce() }.await()
+            run.await()
         } catch (cancellation: CancellationException) {
             // If we were closed, the cancellation is expected — report a clean
             // failure instead of crashing the caller. Otherwise the *caller's*
             // coroutine was cancelled: honour structured concurrency and rethrow.
-            if (closed.get()) closedFailure() else throw cancellation
-        } catch (throwable: Throwable) {
-            // SEC-12: the store/adapter contracts forbid throwing, but defend the
-            // boundary — a misbehaving collaborator must not crash the host app.
-            // runOnce() already moved the machine to SYNCING, so settle it here too:
-            // otherwise syncState is stuck reporting SYNCING until some later run
-            // happens to finish, and any UI bound to it spins forever.
-            stateMachine.transitionTo(SyncState.FAILED)
-            SyncResult.Failure(SyncError.StorageError(throwable))
-        } finally {
-            syncMutex.unlock()
+            if (closed.get()) {
+                closedFailure()
+            } else {
+                run.cancel() // the caller gave up: stop the run too, or a hung call keeps the lock
+                throw cancellation
+            }
         }
     }
+
+    /**
+     * SEC-12: the store/adapter contracts forbid throwing, but defend the boundary — a
+     * misbehaving collaborator must not crash the host app. The machine is settled
+     * first, or `syncState` would report `SYNCING` until some later run finishes.
+     */
+    private suspend fun runGuarded(): SyncResult =
+        try {
+            runOnce()
+        } catch (throwable: Throwable) {
+            stateMachine.transitionTo(SyncState.FAILED)
+            currentCoroutineContext().ensureActive() // closed: propagate the cancellation
+            SyncResult.Failure(SyncError.StorageError(throwable))
+        }
 
     override fun close() {
         // Idempotent: only the first close cancels the scope (SEC-04).
@@ -228,18 +265,24 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         log(LogLevel.DEBUG) { "sync run starting (store=${store != null})" }
         moveToSyncing()
 
+        if (store != null && !failedRequeued) {
+            store.requeueFailed()
+            failedRequeued = true
+        }
+
         // Pull first so conflicts are detected while the local copy is still
         // PENDING; resolved winners are re-queued PENDING and pushed below.
         val pull = if (store != null) pullPhase() else PullOutcome.EMPTY
         val push = pushPhase()
+        var deleteErrors = emptyList<SyncError>()
         if (store != null) {
-            confirmDeletions(store)
+            deleteErrors = confirmDeletions(store)
             store.purgeExpiredTombstones(config.tombstoneRetentionDays)
         }
 
-        // Push errors are surfaced before pull/conflict errors for callers that
+        // Push errors are surfaced before pull/conflict/delete errors for callers that
         // inspect errors.first().
-        val errors = push.errors + pull.errors
+        val errors = push.errors + pull.errors + deleteErrors
         val syncedCount = push.syncedCount + pull.downloadedCount
 
         return finish(errors = errors, syncedCount = syncedCount, conflictCount = pull.conflictCount)
@@ -249,19 +292,43 @@ internal class SyncEngineImpl<T : SyncableEntity>(
 
     private class PushOutcome(val syncedCount: Int, val errors: List<SyncError>)
 
-    private suspend fun pushPhase(): PushOutcome {
-        // Storage-backed engines: seed the in-memory queue from the durable store
-        // so pending work survives process death. Coalescing by id makes
-        // re-seeding an already-queued entity harmless. No-op without a store.
-        //
-        // Seed at most batchSize — the most this run can drain anyway. Asking for
-        // the whole backlog would pull every pending row into memory on every run
-        // just to send `batchSize` of them, which is worst exactly where it hurts
-        // most: a device that has been offline long enough to build one up.
-        store?.let { queue.enqueueAll(it.getPending(config.batchSize)) }
+    /**
+     * The entities this run pushes, at most [SyncEngineConfig.batchSize].
+     *
+     * With a [store], new work comes first and retries fill what is left, so entities
+     * that keep failing cannot hold up the rest of the backlog.
+     */
+    private suspend fun nextBatch(): List<T> {
+        val store = this.store ?: return queue.drainBatch(config.batchSize)
 
-        val batch = queue.drainBatch(config.batchSize)
+        val pending = store.getPending(config.batchSize)
+        // Pending again means edited or restored: an earlier deletion's failures no longer count.
+        pending.forEach { deleteAttempts.remove(it.id) }
+        val room = config.batchSize - pending.size
+        if (room <= 0 || retryCounts.isEmpty()) return pending
+
+        val metas = store.getMetadataByIds(retryCounts.keys.toList())
+        // Synced, deleted or conflicted since it failed: no longer ours to retry.
+        retryCounts.keys.retainAll { id ->
+            val meta = metas[id]
+            meta != null && !meta.isDeleted && (meta.syncState == SyncState.FAILED || meta.syncState == SyncState.PENDING)
+        }
+        val retryIds = retryCounts.keys.filter { metas[it]?.syncState == SyncState.FAILED }.take(room)
+        if (retryIds.isEmpty()) return pending
+        val retries = store.getByIds(retryIds)
+        // The host removed the row itself: nothing to send, and it must not keep a retry slot.
+        retryCounts.keys.removeAll(retryIds.filterNot { it in retries }.toSet())
+        return pending + retries.values
+    }
+
+    private suspend fun pushPhase(): PushOutcome {
+        val batch = nextBatch()
         if (batch.isEmpty()) return PushOutcome(syncedCount = 0, errors = emptyList())
+
+        // Recorded before sending: a push whose response is lost may still have landed.
+        for (entity in batch) {
+            pushedVersions[entity.id] = pushedVersions[entity.id].orEmpty() + entity.lastModified
+        }
 
         // Push each item concurrently, capped at config.maxConcurrentPushes in flight.
         // supervisorScope means one failing child does not cancel the others;
@@ -276,20 +343,23 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         val successes = outcomes.filter { it.second is NetworkResult.Success }
 
         // A success clears any accumulated retry count for that id.
-        successes.forEach { retryCounts.remove(it.first.id) }
+        successes.forEach { (entity, _) ->
+            retryCounts.remove(entity.id)
+            pushedVersions[entity.id] = setOf(entity.lastModified)
+        }
 
-        // Re-queue failed items so they are retried on the next run — unless
-        // they have now failed more than maxRetries times in a row, in which
-        // case they are left FAILED for good rather than retried forever.
+        // Retry failed items on the next run — unless the server has now refused
+        // them more than maxRetries times in a row. Being offline, an outage or an
+        // expired login says nothing about the entity, so those do not count.
         val exhausted = HashSet<String>()
-        failures.forEach { (entity, _) ->
-            val attempts = (retryCounts[entity.id] ?: 0) + 1
+        failures.forEach { (entity, result) ->
+            // remove + put moves the id to the back of the retry order.
+            val attempts = (retryCounts.remove(entity.id) ?: 0) + if (result.isTransient()) 0 else 1
             if (attempts <= config.maxRetries) {
                 retryCounts[entity.id] = attempts
-                queue.enqueue(entity)
+                if (store == null) queue.enqueue(entity)
             } else {
-                retryCounts.remove(entity.id) // give up; a future edit starts fresh
-                exhausted += entity.id
+                exhausted += entity.id // give up; a future edit starts fresh
             }
         }
         if (exhausted.isNotEmpty()) {
@@ -297,12 +367,13 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         }
 
         // Persist each entity's outcome to the durable store: SYNCED for accepted
-        // items, FAILED for rejected ones. No-op without a store.
+        // items, FAILED for the rest — unless it was edited meanwhile, in which case
+        // it stays PENDING. No-op without a store.
         store?.let { s ->
             val failedIds = failures.mapTo(HashSet(failures.size)) { it.first.id }
             for ((entity, _) in outcomes) {
                 if (entity.id in failedIds) {
-                    s.markSyncState(entity.id, SyncState.FAILED)
+                    s.markFailedIfUnchanged(entity.id, entity.lastModified)
                 } else {
                     s.markSyncedIfUnchanged(entity.id, entity.lastModified)
                 }
@@ -315,14 +386,21 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         )
     }
 
-    private suspend fun pushOne(entity: T): NetworkResult<Unit> =
+    private suspend fun pushOne(entity: T): NetworkResult<Unit> = callAdapter { adapter.push(listOf(entity)) }
+
+    /**
+     * Run one adapter call. The contract forbids throwing, but defend the boundary.
+     * Real cancellation propagates; a [CancellationException] raised while this
+     * coroutine is still active came from inside the adapter (typically its own
+     * `withTimeout`) and is an ordinary failure of that call.
+     */
+    private suspend fun <R> callAdapter(call: suspend () -> NetworkResult<R>): NetworkResult<R> =
         try {
-            adapter.push(listOf(entity))
-        } catch (cancellation: CancellationException) {
-            throw cancellation // never swallow cancellation — structured concurrency
+            call()
         } catch (throwable: Throwable) {
-            // The adapter contract forbids throwing, but defend the boundary.
-            NetworkResult.UnknownError(throwable)
+            currentCoroutineContext().ensureActive()
+            if (throwable is TimeoutCancellationException) NetworkResult.NetworkError(throwable)
+            else NetworkResult.UnknownError(throwable)
         }
 
     // --- Pull phase -----------------------------------------------------------
@@ -353,15 +431,20 @@ internal class SyncEngineImpl<T : SyncableEntity>(
             pullSince.set(store.getWatermark())
         }
 
-        val remote = when (val result = pullRemote(pullSince.get())) {
+        val since = pullSince.get()
+        val remote = when (val result = callAdapter { adapter.pull(since) }) {
             is NetworkResult.Success -> result.data
             else -> return PullOutcome(downloadedCount = 0, conflictCount = 0, errors = listOf(result.toSyncError()))
         }
-        if (remote.isEmpty()) return PullOutcome.EMPTY
+        if (remote.isEmpty()) {
+            pulledVersions = emptyMap()
+            return PullOutcome.EMPTY
+        }
 
         val downloads = ArrayList<T>(remote.size)
         val winners = ArrayList<T>()
         val conflictErrors = ArrayList<SyncError>()
+        val reconciled = HashMap<String, Long>()
         var maxSeen = pullSince.get()
         // Lowest lastModified among this batch's Unresolvable/Skip entities, if
         // any. maxSeen must never reach or pass it: `pull(since)` only returns
@@ -388,10 +471,17 @@ internal class SyncEngineImpl<T : SyncableEntity>(
             when (val decision = reconcile(localEntity, localMeta, entity)) {
                 is Reconciliation.Apply -> {
                     downloads += decision.winner
+                    reconciled[entity.id] = entity.lastModified
                     maxSeen = maxOf(maxSeen, plausibleWatermark(entity.lastModified))
                 }
                 is Reconciliation.Resolved -> {
                     winners += decision.winner
+                    reconciled[entity.id] = entity.lastModified
+                    maxSeen = maxOf(maxSeen, plausibleWatermark(entity.lastModified))
+                }
+                // Nothing to write: the local edit is newer and is pushed below.
+                Reconciliation.AlreadyKnown -> {
+                    reconciled[entity.id] = entity.lastModified
                     maxSeen = maxOf(maxSeen, plausibleWatermark(entity.lastModified))
                 }
                 is Reconciliation.Unresolvable -> {
@@ -408,13 +498,18 @@ internal class SyncEngineImpl<T : SyncableEntity>(
 
         if (downloads.isNotEmpty()) {
             store.upsert(downloads)
-            for (entity in downloads) store.markSyncState(entity.id, SyncState.SYNCED)
+            for (entity in downloads) {
+                // The guarded form only updates; a first-time download has no row yet.
+                if (entity.id in localMetas) store.markSyncedIfUnchanged(entity.id, entity.lastModified)
+                else store.markSyncState(entity.id, SyncState.SYNCED)
+            }
         }
         if (winners.isNotEmpty()) {
             store.upsert(winners)
             for (entity in winners) store.markSyncState(entity.id, SyncState.PENDING)
         }
 
+        pulledVersions = reconciled
         pullSince.set(maxSeen)
         store.setWatermark(maxSeen)
         return PullOutcome(downloadedCount = downloads.size, conflictCount = winners.size, errors = conflictErrors)
@@ -431,15 +526,6 @@ internal class SyncEngineImpl<T : SyncableEntity>(
      */
     private fun plausibleWatermark(lastModified: Long): Long = minOf(lastModified, clock())
 
-    private suspend fun pullRemote(since: Long): NetworkResult<List<T>> =
-        try {
-            adapter.pull(since)
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (throwable: Throwable) {
-            NetworkResult.UnknownError(throwable)
-        }
-
     /**
      * Decide what to do with a single remote entity given its local counterpart.
      *
@@ -447,7 +533,9 @@ internal class SyncEngineImpl<T : SyncableEntity>(
      * its [SyncMetadata.syncState] is [SyncState.SYNCED]; any other state
      * (PENDING/FAILED/CONFLICT) means it holds local changes the server has not
      * accepted. A remote change for a dirty local row is a genuine conflict,
-     * resolved by the [resolver] if one is set. A clean local row (or none at all,
+     * resolved by the [resolver] if one is set — unless the "change" is a version this
+     * device already sent or reconciled, or is identical to the local copy, neither of
+     * which is a change at all. A clean local row (or none at all,
      * or one with no sync history yet) lets the remote copy win.
      */
     private fun reconcile(local: T?, localMeta: SyncMetadata?, remote: T): Reconciliation<T> = when {
@@ -456,9 +544,19 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         localMeta.isDeleted -> Reconciliation.Skip
         // Clean local row → remote is authoritative.
         localMeta.syncState == SyncState.SYNCED -> Reconciliation.Apply(remote)
+        // Dirty, but both sides already hold the same content (e.g. the push landed and
+        // only its response was lost) → converged.
+        // lastModified is checked too because a host's equals() may compare only the id.
+        local.lastModified == remote.lastModified && local == remote -> Reconciliation.Apply(remote)
+        // The version the local edit was made on top of → nothing new to reconcile.
+        localMeta.syncState != SyncState.CONFLICT && isKnownVersion(remote) -> Reconciliation.AlreadyKnown
         // Dirty local row + remote change → conflict.
         else -> resolveConflict(local, remote)
     }
+
+    private fun isKnownVersion(remote: T): Boolean =
+        pulledVersions[remote.id] == remote.lastModified ||
+            pushedVersions[remote.id]?.contains(remote.lastModified) == true
 
     private fun resolveConflict(local: T, remote: T): Reconciliation<T> {
         val resolver = this.resolver ?: return Reconciliation.Unresolvable
@@ -478,6 +576,8 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         data class Resolved<out T>(val winner: T) : Reconciliation<T>
         /** A conflict with no resolver (or the resolver failed). */
         data object Unresolvable : Reconciliation<Nothing>
+        /** A version this device already sent or reconciled; the local edit on top of it stands. */
+        data object AlreadyKnown : Reconciliation<Nothing>
         /** Leave local state untouched (e.g. a pending local deletion). */
         data object Skip : Reconciliation<Nothing>
     }
@@ -490,29 +590,64 @@ internal class SyncEngineImpl<T : SyncableEntity>(
      * once the remote confirms it, capped at [SyncEngineConfig.batchSize] per run so a
      * large offline-deletion backlog doesn't load every tombstone into memory and issue
      * one oversized request at once (remaining tombstones drain on later runs).
+     *
+     * If the server rejects the batch, each id is tried alone so that one bad id
+     * cannot block the others. An id that keeps failing is given up on, see
+     * [deleteAttempts].
+     *
+     * @return one error per deletion that was not confirmed.
      */
-    private suspend fun confirmDeletions(store: LocalSyncStore<T>) {
-        val tombstones = store.getTombstones(config.batchSize)
-        if (tombstones.isEmpty()) return
+    private suspend fun confirmDeletions(store: LocalSyncStore<T>): List<SyncError> {
+        val gaveUp = deleteAttempts.filterValues { it > config.maxRetries }.keys
+        val ids = store.getTombstones(config.batchSize + gaveUp.size)
+            .map { it.id }
+            .filterNot { it in gaveUp }
+            .take(config.batchSize)
+        if (ids.isEmpty()) return emptyList()
 
-        val ids = tombstones.map { it.id }
-        val result = try {
-            adapter.delete(ids)
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (throwable: Throwable) {
-            NetworkResult.UnknownError(throwable)
+        val batchResult = callAdapter { adapter.delete(ids) }
+        val results: List<Pair<String, NetworkResult<Unit>>> =
+            if (ids.size > 1 && batchResult is NetworkResult.HttpError && !batchResult.isTransient()) {
+                supervisorScope {
+                    ids.map { id ->
+                        async { id to pushSemaphore.withPermit { callAdapter { adapter.delete(listOf(id)) } } }
+                    }.awaitAll()
+                }
+            } else {
+                ids.map { it to batchResult }
+            }
+
+        // The host may have restored an entity (enqueue) while the call was in flight;
+        // it is live again, so neither drop it nor overwrite its PENDING state.
+        val metas = store.getMetadataByIds(ids)
+        val stillDeleted = results.filter { (id, _) -> metas[id]?.isDeleted != false }
+
+        val confirmed = stillDeleted.filter { it.second is NetworkResult.Success }.map { it.first }
+        if (confirmed.isNotEmpty()) {
+            store.hardDelete(confirmed)
+            pushedVersions.keys.removeAll(confirmed.toSet())
         }
-        if (result is NetworkResult.Success) {
-            // The server confirmed the deletion — safe to drop the local rows.
-            store.hardDelete(ids)
-        } else {
-            // Leave a FAILED marker (rather than nothing) so a tombstone that never
-            // existed server-side — created and deleted entirely offline — can still
-            // be reclaimed by purgeExpiredTombstones, which requires FAILED.
-            for (id in ids) store.markSyncState(id, SyncState.FAILED)
+        for ((id, result) in stillDeleted) {
+            if (result is NetworkResult.Success) {
+                deleteAttempts.remove(id)
+                continue
+            }
+            if (!result.isTransient()) deleteAttempts[id] = (deleteAttempts[id] ?: 0) + 1
+            // FAILED lets purgeExpiredTombstones reclaim a tombstone the server will never
+            // confirm. Only a real refusal qualifies: after an outage or a login problem
+            // the server still holds the record, so the tombstone must outlive it.
+            store.markSyncState(id, if (result.isRefusal()) SyncState.FAILED else SyncState.PENDING)
         }
+        return results.filter { it.second !is NetworkResult.Success }.map { it.second.toSyncError() }
     }
+
+    /** A failure that says nothing about what was sent: it may well succeed unchanged later. */
+    private fun NetworkResult<*>.isTransient(): Boolean =
+        this is NetworkResult.NetworkError || (this is NetworkResult.HttpError && code in TRANSIENT_HTTP_CODES)
+
+    /** A 4xx rejecting this request for good. 403 is left out: servers also use it for expired logins. */
+    private fun NetworkResult<*>.isRefusal(): Boolean =
+        this is NetworkResult.HttpError && code in 400..499 && code != 403 && !isTransient()
 
     // --- Result & state -------------------------------------------------------
 
@@ -607,6 +742,11 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         is SyncError.ConflictUnresolvable -> "ConflictUnresolvable(id=${error.entityId})"
         is SyncError.StorageError -> "StorageError(${error.cause::class.simpleName})"
     }
+
+    private companion object {
+        /** Unauthorized, timeout, too early, rate limited, and gateway or availability errors. */
+        val TRANSIENT_HTTP_CODES = setOf(401, 408, 425, 429, 502, 503, 504)
+    }
 }
 
 /**
@@ -615,8 +755,8 @@ internal class SyncEngineImpl<T : SyncableEntity>(
  *
  * Note the imperfect fit for [NetworkResult.UnknownError]: the locked public
  * [SyncError] has no "unexpected" branch, so it is reported as
- * [SyncError.StorageError] carrying the original cause. See memory.md
- * ISSUE-014 — adding a dedicated branch is a future, source-breaking change.
+ * [SyncError.StorageError] carrying the original cause. Adding a dedicated branch
+ * is a future, source-breaking change.
  */
 private fun NetworkResult<*>.toSyncError(): SyncError = when (this) {
     is NetworkResult.Success -> error("Success is not an error outcome")

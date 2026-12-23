@@ -1,6 +1,6 @@
 # SyncEngine
 
-[![Maven Central](https://img.shields.io/maven-central/v/io.github.prathamesh2640/sync-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.prathamesh2640/sync-core/0.2.0)
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.prathamesh2640/sync-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.prathamesh2640/sync-core/0.3.0)
 [![CI](https://github.com/Prathamesh2640/Sync-Engine-Library/actions/workflows/ci.yml/badge.svg)](https://github.com/Prathamesh2640/Sync-Engine-Library/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![API docs](https://img.shields.io/badge/docs-Dokka-blue.svg)](https://prathamesh2640.github.io/Sync-Engine-Library/)
@@ -70,11 +70,11 @@ Ships as standard Android AARs — nothing about your host app's toolchain matte
 
 ```kotlin
 dependencies {
-    implementation("io.github.prathamesh2640:sync-core:0.2.0")               // required
-    implementation("io.github.prathamesh2640:sync-storage-room:0.2.0")       // optional
-    implementation("io.github.prathamesh2640:sync-network-retrofit:0.2.0")   // optional
-    implementation("io.github.prathamesh2640:sync-workmanager:0.2.0")        // optional
-    debugImplementation("io.github.prathamesh2640:sync-ui-dashboard:0.2.0")  // debug only — never ship in release
+    implementation("io.github.prathamesh2640:sync-core:0.3.0")               // required
+    implementation("io.github.prathamesh2640:sync-storage-room:0.3.0")       // optional
+    implementation("io.github.prathamesh2640:sync-network-retrofit:0.3.0")   // optional
+    implementation("io.github.prathamesh2640:sync-workmanager:0.3.0")        // optional
+    debugImplementation("io.github.prathamesh2640:sync-ui-dashboard:0.3.0")  // debug only — never ship in release
 }
 ```
 
@@ -99,7 +99,7 @@ use the 7-40 char commit SHA in its place instead — SHAs always rebuild fresh.
 
 ### Local development
 
-Developing the library alongside a host app, or testing an unpublished change? Use a Gradle composite build (`includeBuild("../Sync-Engine-Library")` + `dependencySubstitution` in the host's `settings.gradle.kts`) or `./gradlew publishToMavenLocal` — see [SETUP.md § 9](SETUP.md) for the full local-Maven walkthrough.
+Developing the library alongside a host app, or testing an unpublished change? Use a Gradle composite build (`includeBuild("../Sync-Engine-Library")` + `dependencySubstitution` in the host's `settings.gradle.kts`) or `./gradlew publishToMavenLocal` — then add `mavenLocal()` to the host's `dependencyResolutionManagement` repositories.
 
 ### Permissions
 
@@ -108,7 +108,7 @@ Developing the library alongside a host app, or testing an unpublished change? U
 <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" /> <!-- optional: lets WorkManager wait for a real network -->
 ```
 
-The library modules inherit these through manifest merging — they don't declare permissions themselves. `:sync-ui-dashboard` contributes a debug-only, non-exported `SyncDashboardActivity`.
+`:sync-core` already declares both, so manifest merging adds them to your app even if you leave them out. `:sync-ui-dashboard` contributes a debug-only, non-exported `SyncDashboardActivity`.
 
 ---
 
@@ -149,15 +149,22 @@ data class Note(
 ) : SyncableEntity
 ```
 
-Creating or updating a row isn't enough by itself — call `store.enqueue(entity)` after every local insert/update (persists + marks `PENDING`; there's no column default doing this implicitly). For a delete, call `store.markDeleted(id)` instead: SyncEngine confirms the tombstone directly against the remote and hard-deletes the local row only after the server confirms it — the tombstone's content is never sent as a `push` upsert, so deletions are never lost while offline and never risk resurrecting the row on another device.
+Creating or updating a row isn't enough by itself — call `store.enqueue(entity)` after every local insert/update (persists + marks `PENDING`; there's no column default doing this implicitly). For a delete, call `store.markDeleted(id)` instead: SyncEngine confirms the tombstone directly against the remote and hard-deletes the local row only after the server confirms it — the tombstone's content is never sent as a `push` upsert, so deletions are never lost while offline and never risk resurrecting the row on another device. Calling `enqueue` on an entity whose deletion isn't confirmed yet restores it. Always change `lastModified` when you edit an entity; it is how the engine tells versions apart.
 
-**Sync lifecycle.** Every entity moves through `PENDING → SYNCING → SYNCED`, with `FAILED` (re-queued next run) and `CONFLICT` (resolved by your `ConflictResolver` → `PENDING` → pushed back) branches. Beyond the single `syncState: StateFlow<SyncState>` enum, `engine.stats: StateFlow<SyncStats>` reports pending/failed/conflict counts (via `store.counts()`), the last run's timestamp, and its first error — updated once at the end of every `triggerSync()` run, not on every local write. This is what backs the debug dashboard with no host-side hand-counting.
+**Sync lifecycle.** Every entity moves through `PENDING → SYNCING → SYNCED`, with `FAILED` (retried next run) and `CONFLICT` (resolved by your `ConflictResolver` → `PENDING` → pushed back) branches. Beyond the single `syncState: StateFlow<SyncState>` enum, `engine.stats: StateFlow<SyncStats>` reports pending/failed/conflict counts (via `store.counts()`), the last run's timestamp, and its first error — updated once at the end of every `triggerSync()` run, not on every local write. This is what backs the debug dashboard with no host-side hand-counting.
+
+**Retries.** A failed entity is retried on later runs. After more than `maxRetries` (default 3) consecutive refusals by the server it stays `FAILED` until it's edited or a new engine instance starts, such as after a process restart. Being offline, HTTP 401/408/425/429 and 502/503/504 don't count. The same limit applies to deletions. A deletion the server refuses (a 4xx other than those and 403) is dropped locally once `tombstoneRetentionDays` (default 30) have passed since the deletion; no other failure ever drops one.
 
 **Network adapter.** Implement `SyncNetworkAdapter<T>` — three `suspend` methods (`push`/`pull`/`delete`) that never throw, mapping every outcome onto a `NetworkResult` (`Success`/`HttpError`/`NetworkError`/`UnknownError`). If your API is Retrofit-based, `:sync-network-retrofit`'s `RetrofitSyncAdapter` does this mapping for you — hand it three suspend call references returning `retrofit2.Response`:
 
 ```kotlin
 val adapter = RetrofitSyncAdapter<Note>(pushCall = api::push, pullCall = api::pull, deleteCall = api::delete)
 ```
+
+Your backend should follow two rules:
+
+- **Filter `pull(since)` by when the server received a change, not by the entity's `lastModified`.** Otherwise an edit another device made offline and uploaded late can be skipped for good, especially with a persisted watermark. Allow a margin for clock differences between devices and server, because `since` comes from entity timestamps. Returning an entity twice is harmless.
+- **Make `delete` idempotent.** Return success for ids the server doesn't have; an entity created and deleted offline was never pushed.
 
 Auth headers, idempotency headers, and retry policy live on **your** `OkHttpClient` — the library is hands-off there.
 
@@ -173,6 +180,8 @@ val lastWriteWins = ConflictResolver<Note> { local, remote ->
 
 Pass a resolver to `SyncEngine.create(..., resolver = ...)` to enable two-way sync; without one, a conflict leaves the entity `CONFLICT` and reports `SyncError.ConflictUnresolvable`. Server-Wins and custom-merge variants are demonstrated in the sample app.
 
+The engine recognises its own pushes when the server returns them, but only within one process. After a restart, an entity you've edited again can meet an earlier version it had already pushed or pulled as `remote`. The Last-Write-Wins resolver above handles that correctly; Server-Wins would discard the newer edit.
+
 **Local storage.** By default the engine keeps its queue in memory — give it a `LocalSyncStore` for durability across process death:
 
 ```kotlin
@@ -186,7 +195,9 @@ interface LocalSyncStore<T : SyncableEntity> {
     suspend fun getTombstones(limit: Int): List<T>     // default: getTombstones().take(limit); bounds like getPending
     suspend fun markSyncState(id: String, state: SyncState)   // upsert — creates the row if absent
     suspend fun enqueue(entity: T)                             // default: upsert(listOf(entity)) + markSyncState(id, PENDING)
-    suspend fun markSyncedIfUnchanged(id: String, lastModified: Long)  // default: unconditional markSyncState(id, SYNCED)
+    suspend fun markSyncedIfUnchanged(id: String, lastModified: Long)  // default: checks via getByIds, then marks SYNCED
+    suspend fun markFailedIfUnchanged(id: String, lastModified: Long)  // default: checks via getByIds, then marks FAILED
+    suspend fun requeueFailed()                                 // default: no-op — FAILED (tombstones too) -> PENDING after a restart; override it
     suspend fun getWatermark(): Long                            // default: 0L — persisted pull watermark, opt-in
     suspend fun setWatermark(value: Long)                       // default: no-op
     suspend fun markDeleted(id: String)
@@ -281,14 +292,14 @@ Every public symbol is annotated so Java callers get idiomatic APIs — a `Build
 
 ## Testing your integration
 
-**161 automated tests** across all six modules, all JVM (no emulator required).
+**199 automated tests** across all six modules, all JVM (no emulator required).
 
 | Module | Tests | Where |
 |---|---|---|
-| `:sync-core` | 110 | JVM |
-| `:sync-storage-room` | 24 (Robolectric + real Room in-memory) | JVM |
+| `:sync-core` | 118 | JVM |
+| `:sync-storage-room` | 51 (Robolectric + real Room in-memory) | JVM |
 | `:sync-network-retrofit` | 7 (MockWebServer) | JVM |
-| `:sync-workmanager` | 6 (`WorkManagerTestInitHelper` + Robolectric) | JVM |
+| `:sync-workmanager` | 9 (`WorkManagerTestInitHelper` + Robolectric) | JVM |
 | `:sync-ui-dashboard` | 6 | JVM |
 | `:sample-app` | 8 | JVM |
 
@@ -304,7 +315,9 @@ Run everything: `./gradlew test`. For your own integration, the simplest smoke t
 
 **Does the engine own a thread pool?** No — it borrows `Dispatchers.Default` by default (injectable via the internal constructor). One background coroutine per engine, cancelled by `close()`.
 
-**How does the pull watermark work?** The engine tracks the highest `lastModified` it has successfully applied, in memory only (resets to 0 on process death, triggering a safe full re-pull — `upsert` is idempotent). An entity that hits an unresolved conflict or a pending local deletion does not advance the watermark, so it's requested again on the next pull rather than silently dropped.
+**How does the pull watermark work?** The engine tracks the highest `lastModified` it has successfully applied. By default that is in memory only, so a restart triggers a safe full re-pull (`upsert` is idempotent); pass `watermarkTable` to `RoomSyncAdapter` to persist it. An entity that hits an unresolved conflict or a pending local deletion does not advance the watermark, so it's requested again on the next pull rather than silently dropped.
+
+**Are deletions from other devices synced?** No. `pull` returns live entities only, so a record deleted on another device stays in the local table until your app removes it.
 
 **Is push atomic?** Per-item — each entity is a separate `push([one])` call, so one failure never blocks the others.
 
@@ -320,7 +333,7 @@ Semantic Versioning: **major** = source-breaking public-API change, **minor** = 
 
 ## Contributing & community
 
-Read [`CONTRIBUTING.md`](CONTRIBUTING.md) (dev environment, PR workflow, commit style), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and [`SECURITY.md`](SECURITY.md) (**do not** open a public issue for vulnerabilities) before opening a PR. Large redesigns are best discussed in an issue first — the public API is a forever promise. Maintainers cutting a release: [`RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md).
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) (dev environment, PR workflow, commit style), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and [`SECURITY.md`](SECURITY.md) (**do not** open a public issue for vulnerabilities) before opening a PR. Large redesigns are best discussed in an issue first — the public API is a forever promise. Maintainers cutting a release: [`RELEASING.md`](RELEASING.md). Latest verified state: [`STATUS.md`](STATUS.md).
 
 ---
 

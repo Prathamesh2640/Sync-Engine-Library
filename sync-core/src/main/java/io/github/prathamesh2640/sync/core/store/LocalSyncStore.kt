@@ -177,8 +177,12 @@ public interface LocalSyncStore<T : SyncableEntity> {
      * no error, nothing in [getPending], it just never syncs. [enqueue] collapses
      * the two-call pattern so that mistake isn't possible to make by omission.
      *
+     * Enqueuing an entity that was [markDeleted] but not yet confirmed restores it.
+     *
      * A default method built only from [upsert] and [markSyncState], so existing
-     * implementations get it for free.
+     * implementations get it for free. Those two calls cannot clear
+     * [SyncMetadata.isDeleted], so override this to support restoring (see
+     * `RoomSyncAdapter`).
      *
      * @param entity the entity to persist and mark [SyncState.PENDING].
      */
@@ -199,16 +203,46 @@ public interface LocalSyncStore<T : SyncableEntity> {
      * backed by real storage (e.g. `RoomSyncAdapter`) can express this as one guarded
      * `UPDATE ... WHERE lastModified = ?` with no read-then-write gap.
      *
-     * A default method that ignores the guard and always calls
-     * `markSyncState(id, SyncState.SYNCED)`, so existing implementations keep today's
-     * behavior until they override it with a real check.
+     * The default method checks through [getByIds] and then writes, which narrows the
+     * window but does not close it. Override it with a single guarded write where the
+     * backing store can express one, and leave a tombstoned entity untouched.
      *
      * @param id the [SyncableEntity.id] of the row that was just pushed.
      * @param lastModified the [SyncableEntity.lastModified] value that was actually
      *   pushed — the write-back applies only if the row hasn't changed since.
      */
     public suspend fun markSyncedIfUnchanged(id: String, lastModified: Long) {
-        markSyncState(id, SyncState.SYNCED)
+        if (getByIds(listOf(id))[id]?.lastModified == lastModified) markSyncState(id, SyncState.SYNCED)
+    }
+
+    /**
+     * Mark the entity identified by [id] [SyncState.FAILED] — but only if [lastModified]
+     * still matches the row's current value.
+     *
+     * The failed-push counterpart of [markSyncedIfUnchanged]: an entity edited while its
+     * push was failing is `PENDING` again, and must stay so or the edit is not synced.
+     * The default method has the same narrow window; override it the same way.
+     *
+     * @param id the [SyncableEntity.id] of the row whose push failed.
+     * @param lastModified the [SyncableEntity.lastModified] value of the failed push.
+     */
+    public suspend fun markFailedIfUnchanged(id: String, lastModified: Long) {
+        if (getByIds(listOf(id))[id]?.lastModified == lastModified) markSyncState(id, SyncState.FAILED)
+    }
+
+    /**
+     * Return every [SyncState.FAILED] entity, tombstones included, to
+     * [SyncState.PENDING]. A tombstone stays a tombstone.
+     *
+     * The engine tracks retries in memory, so it calls this once per instance, at the
+     * start of its first run, to pick up entities that failed before the process was
+     * restarted.
+     *
+     * A default no-op, so existing implementations keep compiling. A store that does not
+     * override it leaves such entities `FAILED` until the host enqueues them again.
+     */
+    public suspend fun requeueFailed() {
+        // No-op default: see KDoc.
     }
 
     /**
@@ -246,6 +280,10 @@ public interface LocalSyncStore<T : SyncableEntity> {
      * [SyncState.PENDING] — an upsert, like [markSyncState]. Call this instead of
      * setting a field when the host deletes a record locally.
      *
+     * Implementations should also record *when* the deletion happened, because
+     * [purgeExpiredTombstones] measures retention from it. `RoomSyncAdapter` does so by
+     * setting the row's [SyncableEntity.lastModified] to now.
+     *
      * @param id the [SyncableEntity.id] of the row being deleted.
      */
     public suspend fun markDeleted(id: String)
@@ -268,8 +306,10 @@ public interface LocalSyncStore<T : SyncableEntity> {
      *
      * A row is purged when it is a tombstone ([SyncMetadata.isDeleted] = `true`)
      * **and** in [SyncState.FAILED] **and** its [SyncableEntity.lastModified] is
-     * older than [retentionDays] before now. Never-synced deletions therefore do
-     * not linger on disk indefinitely.
+     * older than [retentionDays] before now ([markDeleted] sets it to the deletion
+     * time). Deletions the server keeps refusing therefore do not linger on disk
+     * indefinitely. The engine marks a tombstone `FAILED` only when the server refuses
+     * it, so being offline, an outage or an expired login never makes it eligible.
      *
      * @param retentionDays how many days a failed tombstone may persist before it
      *   is purged. `0` purges every failed tombstone immediately; negative values

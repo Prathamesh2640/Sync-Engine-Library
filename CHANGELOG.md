@@ -7,7 +7,42 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- `LocalSyncStore.markFailedIfUnchanged(id, lastModified)` and `LocalSyncStore.requeueFailed()`.
+  Both have default implementations, so existing stores keep compiling. Custom stores should
+  override `requeueFailed()`; without it, entities that failed before a restart stay `FAILED`.
+
+### Changed
+- A deletion the server does not confirm now appears in `SyncResult` and `stats.lastError`.
+  Previously the run reported `Success`, so `SyncWorker` never retried it.
+- Connectivity failures and HTTP 401, 408, 425, 429, 502, 503 and 504 no longer count towards
+  `maxRetries`.
+- A tombstone is marked `FAILED`, and so eligible for purging, only when the server refuses it
+  (a 4xx other than 401, 403, 408, 425 and 429). After any other failure it stays `PENDING`.
+- A deletion rejected more than `maxRetries` times is not sent again until a new engine instance
+  starts, so it cannot block newer deletions or fail every run.
+- Cancelling the caller of `triggerSync()` now stops the run. Previously the run carried on.
+- `RoomSyncAdapter.markDeleted` sets the row's `lastModified` to the deletion time.
+- `RoomSyncAdapter.enqueue` restores an entity whose deletion is not confirmed yet.
+- The default `LocalSyncStore.markSyncedIfUnchanged` now compares `lastModified` before writing.
+
 ### Fixed
+- An edit whose push failed is synced after a process restart instead of staying `FAILED`.
+- An edit made while a push of the same entity is failing is no longer lost.
+- Deleting a record last edited more than `tombstoneRetentionDays` ago no longer drops the
+  tombstone after one failed attempt. Retention counts from the deletion, and only a deletion
+  the server refuses is ever purged.
+- A retry always sends the entity's current content. Previously a stale in-memory copy could
+  re-create a deleted record on the server or overwrite it during an unresolved conflict.
+- The server returning this device's own push, a version already pulled, or content identical to
+  the local copy is no longer treated as a conflict.
+- One deletion the server refuses no longer blocks the others in its batch.
+- Cancelling the caller of `triggerSync()` no longer lets a second run overlap the first.
+- Deletions left `FAILED` by 0.2.0 are sent again before they can be purged.
+- A `withTimeout` inside a `SyncNetworkAdapter` is reported as `NetworkUnavailable` instead of
+  aborting the run and leaving `syncState` at `SYNCING`.
 - JitPack builds (README's alternative install path) no longer fail. Two independent breaks:
   JitPack's default image runs JDK 11 but this project's Gradle 9.4.1 requires 17+ (fixed via
   a new `jitpack.yml` pinning `openjdk17`), and every module's `signAllPublications()` ran
@@ -86,13 +121,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   `ACCESS_NETWORK_STATE`. No 0.1.0 library module declared either permission, so
   `triggerSync()` failed as `NetworkUnavailable` against a fully reachable backend on any
   host that hadn't added both permissions itself — contradicting README's "inherited via
-  manifest merging" claim. Found during external integration validation
-  (`validation/findings.md` FINDING-001).
+  manifest merging" claim. Found during external integration validation.
 - README's `RoomSyncAdapter` section now documents that the `notes_sync_meta` `Migration`
   must be paired with a `RoomDatabase.Callback.onCreate` running the same
   `CREATE TABLE IF NOT EXISTS` — Room skips `Migration`s on a fresh install, so following
   the previous guidance as written threw `SQLiteException` on first launch
-  (`validation/findings.md` FINDING-002).
+  (found in the same validation).
 
 ## [0.1.0] - 2026-08-22
 
@@ -314,5 +348,8 @@ First public release.
   testing, FAQ, and versioning.
 - SETUP.md with the developer environment requirements.
 
-[Unreleased]: https://github.com/Prathamesh2640/Sync-Engine-Library/compare/v0.1.0...main
+[Unreleased]: https://github.com/Prathamesh2640/Sync-Engine-Library/compare/v0.3.0...main
+[0.3.0]: https://github.com/Prathamesh2640/Sync-Engine-Library/releases/tag/v0.3.0
+[0.2.0]: https://github.com/Prathamesh2640/Sync-Engine-Library/releases/tag/v0.2.0
+[0.1.1]: https://github.com/Prathamesh2640/Sync-Engine-Library/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Prathamesh2640/Sync-Engine-Library/releases/tag/v0.1.0

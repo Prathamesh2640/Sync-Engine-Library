@@ -33,11 +33,16 @@ package io.github.prathamesh2640.sync.core.engine
  *   request. Must be `> 0` and at most [MAX_BATCH_SIZE].
  * @property maxRetries how many times a [io.github.prathamesh2640.sync.core.model.SyncState.FAILED]
  *   entity is retried — on the next [io.github.prathamesh2640.sync.core.engine.SyncEngine.triggerSync]
- *   call, no engine-internal delay — before it is left failed. The cadence between runs (and any
+ *   call, no engine-internal delay — before it is left failed. Connectivity
+ *   failures and HTTP 401, 408, 425, 429, 502, 503 and 504 do not count. An entity left failed is tried again once it is edited, or when a new engine instance
+ *   starts with a fresh budget. The same limit applies to each unconfirmed deletion. The cadence between runs (and any
  *   backoff) is entirely the host [io.github.prathamesh2640.sync.core.scheduler.SyncScheduler]'s concern.
  *   Must be `>= 0`.
- * @property tombstoneRetentionDays how long a confirmed-deleted (tombstoned)
- *   record is kept locally before it is hard-deleted. Must be `>= 0`.
+ * @property tombstoneRetentionDays how many days after a local deletion to keep a tombstone the
+ *   server refuses to confirm (a 4xx other than 401, 403, 408, 425 and 429). After that it is
+ *   dropped locally even though the server may still hold the record; `0` drops it on the first
+ *   refusal. Other failures never drop a tombstone, and confirmed deletions are removed at once.
+ *   Must be `>= 0`.
  * @property maxConcurrentPushes upper bound on simultaneous in-flight pushes
  *   within one batch (SEC-11 hardening). Must be `> 0`.
  * @property logLevel diagnostic logging verbosity. See [LogLevel].

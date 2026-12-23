@@ -17,8 +17,7 @@ abstract class NoteDatabase : RoomDatabase() {
     companion object {
         /**
          * v1 → v2: sync lifecycle moves off `notes.syncState`/`notes.isDeleted`
-         * into the new `notes_sync_meta` side table (ADL-022 in the library's
-         * memory.md). Backfills existing rows into it, then recreates `notes`
+         * into the new `notes_sync_meta` side table. Backfills existing rows into it, then recreates `notes`
          * without the two dropped columns — SQLite has no `DROP COLUMN` before
          * 3.35, so a rename-recreate-drop is the portable way to shed them.
          */

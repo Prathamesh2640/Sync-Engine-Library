@@ -7,8 +7,8 @@ package io.github.prathamesh2640.sync.core.model
  * [SyncState] and the soft-delete tombstone flag — is **not** a field on this
  * interface; it lives in a library-owned [SyncMetadata] record, keyed by [id],
  * that a [io.github.prathamesh2640.sync.core.store.LocalSyncStore] tracks
- * separately from the host's own entity table. This is deliberate (see
- * ADL-022 in `memory.md`): a host adopting SyncEngine only needs to add
+ * separately from the host's own entity table. This is deliberate:
+ * a host adopting SyncEngine only needs to add
  * [id]/[lastModified] to an existing data class, not sync-state columns.
  *
  * ## Implementing this interface

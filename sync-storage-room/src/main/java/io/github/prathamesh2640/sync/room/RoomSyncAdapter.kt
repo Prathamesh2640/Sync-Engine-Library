@@ -17,7 +17,7 @@ import kotlinx.coroutines.withContext
  * Room-backed [LocalSyncStore] — the durable, offline-first queue the engine drains.
  *
  * Sync lifecycle ([SyncMetadata] — [SyncState] + the tombstone flag) is **not**
- * a column on the host's own entity table (ADL-022 in `memory.md`); it lives in
+ * a column on the host's own entity table; it lives in
  * a small, library-shaped side table you create via migration and name via
  * [metadataTable]. `getPending`/`getTombstones` join it against the host table
  * through the same host-supplied [rawQuery] function reference used for every
@@ -250,7 +250,11 @@ public class RoomSyncAdapter<T : SyncableEntity> @JvmOverloads constructor(
                 "INSERT OR IGNORE INTO `$metaTable` (id, syncState, isDeleted) VALUES (?, ?, 0)",
                 arrayOf<Any?>(entity.id, SyncState.PENDING.name),
             )
-            db.execSQL("UPDATE `$metaTable` SET syncState = ? WHERE id = ?", arrayOf<Any?>(SyncState.PENDING.name, entity.id))
+            // isDeleted = 0: enqueuing a tombstoned entity restores it.
+            db.execSQL(
+                "UPDATE `$metaTable` SET syncState = ?, isDeleted = 0 WHERE id = ?",
+                arrayOf<Any?>(SyncState.PENDING.name, entity.id),
+            )
         }
         database.invalidationTracker.refreshVersionsAsync()
     }
@@ -275,22 +279,41 @@ public class RoomSyncAdapter<T : SyncableEntity> @JvmOverloads constructor(
         database.invalidationTracker.refreshVersionsAsync()
     }
 
-    // Guarded write-back: only stamps SYNCED if the host row's lastModified still
-    // matches what was actually pushed — closing the window where a concurrent edit
+    // Guarded write-back: only stamps the push outcome if the host row's lastModified
+    // still matches what was actually pushed — closing the window where a concurrent edit
     // (which bumps lastModified and re-marks PENDING) would otherwise get silently
     // overwritten by a push that started before the edit landed. One statement, no
     // read-then-write gap.
-    override suspend fun markSyncedIfUnchanged(id: String, lastModified: Long) {
+    override suspend fun markSyncedIfUnchanged(id: String, lastModified: Long): Unit =
+        markIfUnchanged(id, lastModified, SyncState.SYNCED)
+
+    override suspend fun markFailedIfUnchanged(id: String, lastModified: Long): Unit =
+        markIfUnchanged(id, lastModified, SyncState.FAILED)
+
+    private suspend fun markIfUnchanged(id: String, lastModified: Long, state: SyncState) {
         database.withTransaction {
             database.openHelper.writableDatabase.execSQL(
-                "UPDATE `$metaTable` SET syncState = ? WHERE id = ? AND EXISTS " +
+                "UPDATE `$metaTable` SET syncState = ? WHERE id = ? AND isDeleted = 0 AND EXISTS " +
                     "(SELECT 1 FROM `$table` t WHERE t.$colId = ? AND t.$colModified = ?)",
-                arrayOf<Any?>(SyncState.SYNCED.name, id, id, lastModified),
+                arrayOf<Any?>(state.name, id, id, lastModified),
             )
         }
         database.invalidationTracker.refreshVersionsAsync()
     }
 
+    override suspend fun requeueFailed() {
+        database.withTransaction {
+            database.openHelper.writableDatabase.execSQL(
+                "UPDATE `$metaTable` SET syncState = ? WHERE syncState = ?",
+                arrayOf<Any?>(SyncState.PENDING.name, SyncState.FAILED.name),
+            )
+        }
+        database.invalidationTracker.refreshVersionsAsync()
+    }
+
+    // Stamps the host row's lastModified with the deletion time, which is what the purge
+    // measures retention from. Left at the last edit, a tombstone for an old record
+    // would count as expired the moment it was created.
     override suspend fun markDeleted(id: String) {
         database.withTransaction {
             val db = database.openHelper.writableDatabase
@@ -302,6 +325,7 @@ public class RoomSyncAdapter<T : SyncableEntity> @JvmOverloads constructor(
                 "UPDATE `$metaTable` SET syncState = ?, isDeleted = 1 WHERE id = ?",
                 arrayOf<Any?>(SyncState.PENDING.name, id),
             )
+            db.execSQL("UPDATE `$table` SET $colModified = ? WHERE $colId = ?", arrayOf<Any?>(clock(), id))
         }
         database.invalidationTracker.refreshVersionsAsync()
     }
@@ -318,7 +342,8 @@ public class RoomSyncAdapter<T : SyncableEntity> @JvmOverloads constructor(
             val db = database.openHelper.writableDatabase
 
             // Retention semantics: a tombstone is expired once it has existed for at
-            // least `retentionDays` (age >= retention), i.e. lastModified <= cutoff.
+            // least `retentionDays` (age >= retention), i.e. lastModified <= cutoff
+            // (markDeleted sets lastModified to the deletion time).
             // Using `<=` (not `<`) makes retentionDays = 0 purge everything
             // immediately and treats the exact window edge as expired.
             val expiredIds = ArrayList<String>()

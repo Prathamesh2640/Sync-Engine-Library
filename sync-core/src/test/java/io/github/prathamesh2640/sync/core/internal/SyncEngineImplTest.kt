@@ -8,7 +8,13 @@ import io.github.prathamesh2640.sync.core.result.SyncError
 import io.github.prathamesh2640.sync.core.result.SyncResult
 import io.github.prathamesh2640.sync.core.testing.Note
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -249,5 +255,62 @@ class SyncEngineImplTest {
 
         release.complete(Unit)
         assertEquals(SyncResult.Success(syncedCount = 1, conflictCount = 0), first.await())
+    }
+
+    /** Adapter whose first push waits for [release]; [ignoreCancel] models a call that cannot be interrupted. */
+    private class HangingAdapter(private val ignoreCancel: Boolean) : SyncNetworkAdapter<Note> {
+        val release = CompletableDeferred<Unit>()
+        var pushes = 0
+        override suspend fun push(payload: List<Note>): NetworkResult<Unit> {
+            if (++pushes == 1) {
+                if (ignoreCancel) withContext(NonCancellable) { release.await() } else release.await()
+            }
+            return NetworkResult.Success(Unit)
+        }
+        override suspend fun pull(since: Long): NetworkResult<List<Note>> = NetworkResult.Success(emptyList())
+        override suspend fun delete(ids: List<String>): NetworkResult<Unit> = NetworkResult.Success(Unit)
+    }
+
+    @Test
+    fun `cancelling the caller stops a hung run so later runs are not blocked`() = runTest {
+        val adapter = HangingAdapter(ignoreCancel = false)
+        val engine = SyncEngineImpl(adapter, config, UnconfinedTestDispatcher(testScheduler))
+        engine.enqueue(note("a"))
+
+        val caller = launch(UnconfinedTestDispatcher(testScheduler)) { engine.triggerSync() }
+        caller.cancelAndJoin()
+
+        engine.enqueue(note("b"))
+        assertEquals(SyncResult.Success(1, 0), engine.triggerSync())
+    }
+
+    @Test
+    fun `a run that cannot stop yet keeps the lock, so a second run never overlaps it`() = runTest {
+        val adapter = HangingAdapter(ignoreCancel = true)
+        val engine = SyncEngineImpl(adapter, config, UnconfinedTestDispatcher(testScheduler))
+        engine.enqueue(note("a"))
+
+        val caller = launch(UnconfinedTestDispatcher(testScheduler)) { engine.triggerSync() }
+        caller.cancelAndJoin()
+        engine.enqueue(note("b"))
+        assertEquals(SyncResult.Success(0, 0), engine.triggerSync())
+        assertEquals(1, adapter.pushes)
+
+        adapter.release.complete(Unit)
+        assertEquals(SyncResult.Success(1, 0), engine.triggerSync())
+    }
+
+    @Test
+    fun `a timeout inside the adapter is a failed push, not a cancelled run`() = runTest {
+        val adapter = object : SyncNetworkAdapter<Note> {
+            override suspend fun push(payload: List<Note>): NetworkResult<Unit> = withTimeout(10) { awaitCancellation() }
+            override suspend fun pull(since: Long): NetworkResult<List<Note>> = NetworkResult.Success(emptyList())
+            override suspend fun delete(ids: List<String>): NetworkResult<Unit> = NetworkResult.Success(Unit)
+        }
+        val engine = SyncEngineImpl(adapter, config, UnconfinedTestDispatcher(testScheduler))
+        engine.enqueue(note("a"))
+
+        assertEquals(SyncResult.Failure(SyncError.NetworkUnavailable), engine.triggerSync())
+        assertEquals(SyncState.FAILED, engine.syncState.value)
     }
 }

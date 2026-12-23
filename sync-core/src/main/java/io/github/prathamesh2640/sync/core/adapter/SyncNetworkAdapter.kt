@@ -42,6 +42,16 @@ public interface SyncNetworkAdapter<T : SyncableEntity> {
     /**
      * Pull entities changed on the remote since a given point in time.
      *
+     * The server should compare [since] with the time it **received** each change, not with
+     * the entity's own [SyncableEntity.lastModified]. Another device may upload an edit
+     * long after making it; filtering on `lastModified` would skip that edit for every
+     * device whose watermark has already moved past it. Allow a margin for differences
+     * between the device and server clocks, since [since] comes from entity timestamps.
+     * Returning an entity more than once within one app process is harmless.
+     *
+     * Deletions made on other devices cannot be reported here: a pulled entity is always
+     * live content.
+     *
      * @param since Unix epoch milliseconds of the last successful pull. Pass `0`
      *   to fetch everything (initial sync).
      * @return [NetworkResult.Success] wrapping the changed entities, otherwise
@@ -51,6 +61,9 @@ public interface SyncNetworkAdapter<T : SyncableEntity> {
 
     /**
      * Confirm hard-deletion of tombstoned entities on the remote.
+     *
+     * Must be idempotent: report success for an id the server does not have. An entity
+     * created and deleted offline was never pushed, and a retried call may repeat ids.
      *
      * @param ids the [SyncableEntity.id] values to delete server-side.
      * @return [NetworkResult.Success] with [Unit] when the server confirmed the

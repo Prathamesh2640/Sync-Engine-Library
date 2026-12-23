@@ -177,7 +177,7 @@ class SyncEngineImplPullTest {
     }
 
     @Test
-    fun `a failed delete confirmation leaves the tombstone FAILED and the row intact`() = runTest {
+    fun `a server error on delete keeps the tombstone pending and the row intact`() = runTest {
         val store = FakeStore(listOf(seeded("d", state = SyncState.PENDING, deleted = true)))
         val adapter = FakeAdapter(deleteOk = false)
         val e = engine(store, adapter, scheduler = testScheduler)
@@ -185,7 +185,7 @@ class SyncEngineImplPullTest {
         e.triggerSync()
 
         assertTrue(adapter.deleted.isEmpty())
-        assertEquals(SyncState.FAILED, store.metadata["d"]?.syncState)
+        assertEquals(SyncState.PENDING, store.metadata["d"]?.syncState)
         assertNotNull(store.rows["d"])
     }
 
@@ -317,7 +317,7 @@ class SyncEngineImplPullTest {
     }
 
     @Test
-    fun `confirmDeletions never looks up metadata — a tombstone is directly confirmable`() = runTest {
+    fun `confirmDeletions looks metadata up once for the whole batch, never per tombstone`() = runTest {
         val store = FakeStore(
             listOf(
                 seeded("d1", state = SyncState.PENDING, deleted = true),
@@ -330,7 +330,7 @@ class SyncEngineImplPullTest {
 
         e.triggerSync()
 
-        assertTrue("no metadata lookup needed to confirm a tombstone", store.getMetadataByIdsCalls.isEmpty())
+        assertEquals(listOf(listOf("d1", "d2", "d3")), store.getMetadataByIdsCalls)
         assertEquals(setOf("d1", "d2", "d3"), adapter.deleted.toSet())
     }
 
