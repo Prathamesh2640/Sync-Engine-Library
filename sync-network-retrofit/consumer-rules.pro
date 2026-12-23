@@ -8,3 +8,8 @@
 
 # Public API host apps construct and hold.
 -keep public class io.github.prathamesh2640.sync.retrofit.RetrofitSyncAdapter { *; }
+
+# RetrofitSyncAdapter recognises these converter exceptions by class name.
+-keepnames class com.google.gson.stream.MalformedJsonException
+-keepnames class com.squareup.moshi.JsonEncodingException
+-keepnames class com.fasterxml.jackson.core.JsonProcessingException

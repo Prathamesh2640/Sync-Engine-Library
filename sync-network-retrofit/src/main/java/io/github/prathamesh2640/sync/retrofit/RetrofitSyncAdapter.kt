@@ -104,11 +104,19 @@ public class RetrofitSyncAdapter<T : SyncableEntity> @JvmOverloads constructor(
             } catch (e: CancellationException) {
                 throw e // cooperative cancellation must propagate
             } catch (e: IOException) {
-                NetworkResult.NetworkError(e)
+                if (e.isParseError()) NetworkResult.UnknownError(e) else NetworkResult.NetworkError(e)
             } catch (e: Throwable) {
                 NetworkResult.UnknownError(e)
             }
         }
+
+    /**
+     * Some converters report an unreadable body with an [IOException] subclass, which
+     * would otherwise look like being offline. Matched by name to avoid depending on any
+     * converter; `consumer-rules.pro` keeps these names in minified apps.
+     */
+    private fun IOException.isParseError(): Boolean =
+        generateSequence<Class<*>>(javaClass) { it.superclass }.any { it.name in PARSE_ERRORS }
 
     /** Maps a resolved [Response] onto Success (via [onSuccess]) or HttpError. */
     private fun <B, R> mapResponse(response: Response<B>, onSuccess: (B?) -> R): NetworkResult<R> =
@@ -120,4 +128,12 @@ public class RetrofitSyncAdapter<T : SyncableEntity> @JvmOverloads constructor(
                 message = response.message().ifBlank { "HTTP ${response.code()}" },
             )
         }
+
+    private companion object {
+        val PARSE_ERRORS = setOf(
+            "com.google.gson.stream.MalformedJsonException",
+            "com.squareup.moshi.JsonEncodingException",
+            "com.fasterxml.jackson.core.JsonProcessingException",
+        )
+    }
 }

@@ -138,6 +138,16 @@ class RetrofitSyncAdapterTest {
 
         assertTrue(result is NetworkResult.UnknownError)
     }
+
+    @Test
+    fun a_body_that_is_not_json_maps_to_unknown_error() = runTest {
+        // Gson throws MalformedJsonException here, which is an IOException.
+        server.enqueue(MockResponse().setResponseCode(200).setBody("<html>maintenance</html>"))
+
+        val result = adapter.pull(since = 0)
+
+        assertTrue("got $result", result is NetworkResult.UnknownError)
+    }
 }
 
 // --- test-only fixtures -------------------------------------------------------
