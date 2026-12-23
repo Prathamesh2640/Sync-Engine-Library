@@ -39,8 +39,7 @@ dependencies {
 
 // F-19: Maven Central Portal coordinates + POM. Shared boilerplate (license,
 // developer, scm) is intentionally duplicated across the 5 publishable modules
-// rather than factored into a convention plugin — see memory.md Pending Work
-// for that as a future, optional simplification.
+// rather than factored into a convention plugin.
 mavenPublishing {
     configure(
         AndroidSingleVariantLibrary(
@@ -51,7 +50,7 @@ mavenPublishing {
     )
 
     // Manual review on the Central Portal UI before the first release goes
-    // live — see PUBLISHING.md. Switch to publishAndReleaseToMavenCentral()
+    // live — see RELEASING.md. Switch to publishAndReleaseToMavenCentral()
     // once the release process is trusted.
     // Explicit host: this plugin version (0.30.0) still defaults publishToMavenCentral()
     // to the legacy OSSRH host, but this account only has a Central Portal token/namespace
@@ -64,7 +63,7 @@ mavenPublishing {
     if (project.hasProperty("signingInMemoryKey")) signAllPublications()
 
     // Version comes from the root build.gradle.kts `allprojects { version }` — the
-    // single place to bump for a release (RELEASE_CHECKLIST.md step 3).
+    // single place to bump for a release (see RELEASING.md).
     coordinates("io.github.prathamesh2640", "sync-core", version.toString())
 
     pom {

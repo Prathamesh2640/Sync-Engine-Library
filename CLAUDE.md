@@ -26,7 +26,7 @@ Run a single test class from the CLI with `--tests`, e.g.
 `./gradlew :sync-core:test --tests "*.SyncStateTest"`.
 
 There are **no instrumented tests** (`androidTest`) — by design. `:sync-storage-room`'s Room adapter and
-`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (154 tests)
+`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (199 tests)
 runs with no emulator, in `./gradlew test`. Don't add `androidTest` sources unless a future change
 genuinely requires a real device/emulator.
 
@@ -50,7 +50,7 @@ sync-core              → Kotlin stdlib + Coroutines only (no android.* imports
 `:sync-core` importing no `android.*` classes is load-bearing, not incidental: it's what lets the
 engine, state machine, and queue be unit-tested on plain JVM with no Robolectric/emulator. That's true
 despite the module itself still applying the `com.android.library` plugin and building a real AAR
-(ADL-002 in `memory.md`) — it isn't a plain Kotlin/JVM module. Never add an `android.*` import to
+(ADL-002) — it isn't a plain Kotlin/JVM module. Never add an `android.*` import to
 `:sync-core`.
 
 Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
@@ -63,7 +63,7 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
 - **`SyncableEntity`** (`:sync-core` model) — the contract every synced data class implements: just `id`
   (client-generated UUID v4, immutable, the idempotency key) and `lastModified`. Sync lifecycle
   (`syncState`, `isDeleted` tombstone flag) is **not** on this interface — it lives in a library-owned
-  `SyncMetadata` record, keyed by id, tracked through `LocalSyncStore` (see ADL-022 in `memory.md`). A
+  `SyncMetadata` record, keyed by id, tracked through `LocalSyncStore` (see ADL-022). A
   host adopting SyncEngine on an existing table therefore doesn't need to add sync-state columns to it.
 - **`SyncNetworkAdapter<T>`** — host-implemented, 3 suspend methods (`push`/`pull`/`delete`), never
   throws, returns `NetworkResult` (`Success`/`HttpError`/`NetworkError`/`UnknownError`).
@@ -76,7 +76,7 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
   Room-backed implementation, backing `SyncMetadata` with a small host-created side table
   (`metadataTable` constructor param) — the host's own entity table stays untouched by sync-state
   columns. `syncState` still lives in exactly one place at a time (single-source storage; ADL-022
-  partially reverses ADL-011's "no library-owned table" for this reason — see `memory.md` for why that's
+  partially reverses ADL-011's "no library-owned table" for this reason — see ADL-022 for why that's
   still safe). `RoomSyncAdapter` talks to the host's DAO only through a `rawQuery` (`@RawQuery`) function
   reference and an `@Upsert` function reference passed in by the caller — never a generic base DAO.
   That's not because Room+KSP can't codegen generic DAOs (a plain non-generic `@Dao` failed identically;
@@ -101,6 +101,11 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
   returning `Success(0, 0)`, not queued or rejected.
 - Batch pushes are per-item (`push([one])` per entity), so one item's failure produces
   `SyncResult.PartialFailure` rather than aborting the batch.
+- Retries: connectivity errors and transient HTTP codes (401/408/425/429/502/503/504) never count towards
+  `maxRetries`. A new engine instance returns `FAILED` rows to `PENDING` (`requeueFailed`). A tombstone is
+  marked `FAILED`, so purgeable, only when the server refuses it; never make an outage purge a deletion.
+- Cancelling the caller of `triggerSync()` cancels the run; the lock is released only when the run has
+  actually ended.
 - The engine never throws across its public API for ordinary failures — outcomes are `SyncResult`/
   `SyncError` sealed values. The one deliberate exception: `triggerSync()` rethrows
   `CancellationException` when the *caller's* own coroutine is cancelled (structured concurrency),
@@ -113,7 +118,7 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
 
 ## Toolchain constraints that aren't obvious from the build files
 
-These are hard-won (see `memory.md` ADL entries and `SETUP.md` § 13 Troubleshooting) — don't "fix" them
+These are hard-won (see the `ADL-NNN` entries and `CONTRIBUTING.md` § Troubleshooting) — don't "fix" them
 back to the more obvious-looking alternative:
 
 - **AGP 9's built-in Kotlin only** — never re-add the standalone `org.jetbrains.kotlin.android` plugin
@@ -148,9 +153,9 @@ back to the more obvious-looking alternative:
 
 ## Where to look for more
 
+- `STATUS.md` — last clean check, what it did not cover, and open limits. Start here.
+- `RELEASING.md` — how to publish a version.
 - `README.md` — full public API walkthrough, module-by-module, with usage examples; treat it as the spec.
 - `CONTRIBUTING.md` — PR workflow, project philosophy, commit conventions.
-- `SETUP.md` — environment setup and a troubleshooting table for the toolchain quirks above.
-- `memory.md` — the project's architecture decision log (`ADL-NNN` entries) and feature history
-  (`FEATURES.md` cross-references these as `F-NN`); consult it before reversing a decision that looks
-  odd — it's very likely deliberate and explained there.
+- `.claude/archive/memory.md` (local only, not tracked) — the architecture decision log. `ADL-NNN` numbers
+  in this file point there; consult it before reversing a decision that looks odd.

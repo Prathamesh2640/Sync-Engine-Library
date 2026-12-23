@@ -24,10 +24,10 @@ plugins {
 // F-18: shared Maven coordinates group/version for every module. This is the
 // SINGLE place the release version is declared — the 5 publishable modules pass
 // `version.toString()` to their own `coordinates(...)` call (F-19), so bumping
-// here bumps everything (RELEASE_CHECKLIST.md step 3).
+// here bumps everything (see RELEASING.md).
 allprojects {
     group = "io.github.prathamesh2640"
-    version = "0.2.0"
+    version = "0.3.0"
 }
 
 // Library hygiene, centralized: every declaration in a publishable module must

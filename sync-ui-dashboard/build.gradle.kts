@@ -77,7 +77,7 @@ mavenPublishing {
     if (project.hasProperty("signingInMemoryKey")) signAllPublications()
 
     // Version comes from the root build.gradle.kts `allprojects { version }` — the
-    // single place to bump for a release (RELEASE_CHECKLIST.md step 3).
+    // single place to bump for a release (see RELEASING.md).
     coordinates("io.github.prathamesh2640", "sync-ui-dashboard", version.toString())
 
     pom {

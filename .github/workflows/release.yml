@@ -1,7 +1,7 @@
 name: Release
 
 # Triggered by pushing a version tag, e.g. `git tag v0.1.0 && git push origin v0.1.0`.
-# See RELEASE_CHECKLIST.md for the full walkthrough before tagging.
+# See RELEASING.md before tagging.
 on:
   push:
     tags:
@@ -30,7 +30,7 @@ jobs:
         run: ./gradlew test
 
       # Credentials/signing key never touch disk as files — vanniktech's plugin
-      # reads them from these exact ORG_GRADLE_PROJECT_* env vars (PUBLISHING.md
+      # reads them from these exact ORG_GRADLE_PROJECT_* env vars (RELEASING.md
       # documents how to generate/obtain each one). Configure the four secrets
       # below in the repo's Settings -> Secrets and variables -> Actions.
       - name: Publish to Maven Central

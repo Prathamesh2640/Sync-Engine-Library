@@ -21,9 +21,9 @@ By participating, you agree to abide by the [Code of Conduct](CODE_OF_CONDUCT.md
 ## Development environment
 
 - JDK **17** (Temurin recommended)
-- Android Studio **Ladybug** (or newer) — matches AGP 9.x
+- A recent Android Studio that supports AGP 9.x
 - Android SDK **36** installed
-- Kotlin **2.1.x** (bundled with AGP 9)
+- Kotlin comes with AGP 9's built-in compiler (2.2.10); don't add the standalone Kotlin Android plugin
 
 Clone and open the project in Android Studio. First `Gradle Sync` fetches dependencies from Google
 Maven + Maven Central. No secrets are needed to build.
@@ -34,7 +34,23 @@ Maven + Maven Central. No secrets are needed to build.
 ./gradlew :sync-core:testDebugUnitTest   # just one module
 ```
 
-The sample-app requires a running emulator (or a physical device) for the end-to-end flow.
+The sample-app requires a running emulator (or a physical device) for the end-to-end flow. There are no
+instrumented tests; the whole suite runs on the JVM. Engine logs are off unless you set
+`SyncEngineConfig.logLevel`; filter Logcat by `[SyncEngine]`.
+
+### Troubleshooting
+
+- **`Using kotlin.sourceSets DSL to add Kotlin sources is not allowed with built-in Kotlin`**: keep
+  `android.disallowKotlinSourceSets=false` in `gradle.properties`; KSP needs it under AGP 9.
+- **KSP fails with `unexpected jvm signature V` or `testedVariantArtifacts … no value`**: keep Room at
+  2.7.1 or newer with the default KSP2 backend. Do not set `ksp.useKSP2=false`.
+- **Compose compiler and Kotlin version mismatch after an AGP bump**: raise `composeCompiler` in
+  `gradle/libs.versions.toml` to match AGP's built-in Kotlin.
+- **`Could not add entry … jvms/metadata.bin`** (Windows): Android Studio's Gradle daemon holds the
+  file. Close Android Studio or build from a second clone. A local `gradle/gradle-daemon-jvm.properties`
+  (ignored by git) also makes Gradle ask for a different JDK than CI uses.
+- **`bundleLibCompileToJarDebug` … used by another process** (Windows): a Gradle daemon still holds the
+  jar. Build with `--no-daemon`.
 
 ---
 

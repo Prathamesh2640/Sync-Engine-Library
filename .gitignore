@@ -62,7 +62,7 @@ firebase.json
 secrets.properties
 *.env
 .env.*
-# GPG signing key exports (PUBLISHING.md §3 has you create these locally for
+# GPG signing key exports (RELEASING.md has you create these locally for
 # Maven Central signing — must never be committed).
 *.asc
 *.gpg
@@ -130,9 +130,7 @@ FEATURES.md
 memory.md
 # Completion roadmap — personal dev tracker, not part of the library
 PLAN.md
-# Personal go-live walkthrough — consolidates PUBLISHING.md + RELEASE_CHECKLIST.md
-# into one linear checklist; those two committed docs are the ones other
-# contributors/maintainers see, this is just your own run-through copy.
+# Personal notes
 GO_LIVE_GUIDE.md
 # Skill update staging folder
 skill-update/
