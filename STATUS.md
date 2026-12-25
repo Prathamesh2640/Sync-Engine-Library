@@ -2,7 +2,7 @@
 
 ## Last clean check
 
-**2026-12-24, commit `349a19f` (version 0.3.0, not yet published)**, in a separate clone on Windows, JDK 17,
+**2026-12-24, commit `349a19f` (version 0.3.0, published to Maven Central on 2026-12-24)**, in a separate clone on Windows, JDK 17,
 without the build cache:
 
 | Check | Result |
@@ -16,8 +16,8 @@ without the build cache:
 
 Tests by module: core 120, storage-room 57, network-retrofit 9, workmanager 9, sample-app 8, ui-dashboard 6.
 
-**Not checked:** nothing ran on a device or emulator; signing and the upload to Maven Central (they run
-only on the release tag); a release build of an app on AGP 8 (only compilation, with AGP 8.13 and Kotlin 2.1.20).
+**Not checked:** nothing ran on a device or emulator; a release build of an app on AGP 8 (only compilation,
+with AGP 8.13 and Kotlin 2.1.20). Signing and the upload ran later, on the release tag, and passed.
 
 ## What 0.3.0 changes
 
