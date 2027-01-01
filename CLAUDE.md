@@ -26,12 +26,12 @@ Run a single test class from the CLI with `--tests`, e.g.
 `./gradlew :sync-core:test --tests "*.SyncStateTest"`.
 
 There are **no instrumented tests** (`androidTest`) — by design. `:sync-storage-room`'s Room adapter and
-`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (209 tests)
+`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (217 tests)
 runs with no emulator, in `./gradlew test`. Don't add `androidTest` sources unless a future change
 genuinely requires a real device/emulator.
 
-CI (`.github/workflows/ci.yml`) runs, in order: `test` → `assembleDebug` →
-`:sample-app:assembleRelease`. Match that locally before considering a change done.
+CI (`.github/workflows/ci.yml`) runs `./gradlew test assembleDebug :sample-app:assembleRelease` in one
+invocation. Match that locally before considering a change done.
 
 ## Module architecture
 

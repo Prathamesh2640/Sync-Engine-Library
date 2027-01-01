@@ -310,14 +310,14 @@ Java callers get a `Builder` for `SyncEngineConfig`, a static `SyncEngine.create
 
 ## Testing your integration
 
-**209 automated tests** across all six modules, all JVM (no emulator required).
+**217 automated tests** across all six modules, all JVM (no emulator required).
 
 | Module | Tests | Where |
 |---|---|---|
-| `:sync-core` | 120 | JVM |
+| `:sync-core` | 124 | JVM |
 | `:sync-storage-room` | 57 (Robolectric + real Room in-memory) | JVM |
 | `:sync-network-retrofit` | 9 (MockWebServer) | JVM |
-| `:sync-workmanager` | 9 (`WorkManagerTestInitHelper` + Robolectric) | JVM |
+| `:sync-workmanager` | 13 (`WorkManagerTestInitHelper` + Robolectric) | JVM |
 | `:sync-ui-dashboard` | 6 | JVM |
 | `:sample-app` | 8 | JVM |
 
