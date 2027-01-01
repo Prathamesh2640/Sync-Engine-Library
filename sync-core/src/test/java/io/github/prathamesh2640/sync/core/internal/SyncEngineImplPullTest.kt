@@ -7,6 +7,7 @@ import io.github.prathamesh2640.sync.core.engine.SyncEngineConfig
 import io.github.prathamesh2640.sync.core.model.SyncCounts
 import io.github.prathamesh2640.sync.core.model.SyncMetadata
 import io.github.prathamesh2640.sync.core.model.SyncState
+import io.github.prathamesh2640.sync.core.model.SyncableEntity
 import io.github.prathamesh2640.sync.core.result.SyncError
 import io.github.prathamesh2640.sync.core.result.SyncResult
 import io.github.prathamesh2640.sync.core.store.LocalSyncStore
@@ -371,5 +372,65 @@ class SyncEngineImplPullTest {
         assertEquals(SyncResult.PartialFailure(1, 1, listOf(SyncError.HttpError(503))), result)
         assertEquals(listOf("a"), adapter.pushedIds)
         assertEquals(listOf("d"), adapter.deleted)
+    }
+
+    /** A server holding one record: a push replaces it, and every pull returns it. */
+    private class OneRecordServer(var record: Note) : SyncNetworkAdapter<Note> {
+        override suspend fun push(payload: List<Note>): NetworkResult<Unit> {
+            record = payload.single()
+            return NetworkResult.Success(Unit)
+        }
+        override suspend fun pull(since: Long): NetworkResult<List<Note>> = NetworkResult.Success(listOf(record))
+        override suspend fun delete(ids: List<String>) = NetworkResult.Success(Unit)
+    }
+
+    @Test
+    fun `resolveConflict pushes the merged version instead of conflicting again`() = runTest {
+        val store = FakeStore(listOf(seeded("x", title = "local", lastModified = 5L)))
+        val server = OneRecordServer(note("x", title = "remote", lastModified = 20L))
+        val e = engine(store, server, scheduler = testScheduler)
+        e.triggerSync()
+        val merged = note("x", title = "merged", lastModified = 30L)
+
+        // Enqueuing alone does not settle it.
+        store.enqueue(merged)
+        assertEquals(SyncResult.Failure(SyncError.ConflictUnresolvable("x")), e.triggerSync())
+
+        assertEquals(SyncResult.Success(syncedCount = 0, conflictCount = 1), e.resolveConflict(merged))
+        assertEquals(SyncResult.Success(syncedCount = 1, conflictCount = 0), e.triggerSync())
+        assertEquals(merged, server.record)
+        assertEquals(SyncState.SYNCED, store.metadata["x"]?.syncState)
+    }
+
+    @Test
+    fun `a remote change after resolveConflict is a new conflict, not overwritten`() = runTest {
+        val store = FakeStore(listOf(seeded("x", title = "local", lastModified = 5L)))
+        val server = OneRecordServer(note("x", title = "remote", lastModified = 20L))
+        val e = engine(store, server, scheduler = testScheduler)
+        e.triggerSync()
+        e.resolveConflict(note("x", title = "merged", lastModified = 30L))
+        val newer = note("x", title = "remote again", lastModified = 25L)
+        server.record = newer
+
+        assertEquals(SyncResult.Failure(SyncError.ConflictUnresolvable("x")), e.triggerSync())
+        assertEquals(newer, server.record)
+    }
+
+    @Test
+    fun `resolveConflict writes nothing without a known conflict, for a wrong type or once closed`() = runTest {
+        val store = FakeStore(listOf(seeded("x", title = "local", lastModified = 5L)))
+        val e = engine(store, OneRecordServer(note("x", title = "remote", lastModified = 20L)), scheduler = testScheduler)
+        val merged = note("x", title = "merged", lastModified = 30L)
+        val otherType = object : SyncableEntity {
+            override val id = "x"
+            override val lastModified = 30L
+        }
+
+        assertEquals(SyncResult.Failure(SyncError.ConflictUnresolvable("x")), e.resolveConflict(merged))
+        e.triggerSync()
+        assertTrue((e.resolveConflict(otherType) as SyncResult.Failure).error is SyncError.StorageError)
+        e.close()
+        assertTrue((e.resolveConflict(merged) as SyncResult.Failure).error is SyncError.StorageError)
+        assertEquals("local", store.rows["x"]?.title)
     }
 }

@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -163,6 +164,9 @@ internal class SyncEngineImpl<T : SyncableEntity>(
     /** The last version reconciled by a pull per id, so a re-delivery is recognised. */
     private val pulledVersions = HashMap<String, Version>()
 
+    /** The remote version behind each unresolved conflict, until [resolveConflict] or a later pull settles it. */
+    private val conflictingVersions = HashMap<String, Version>()
+
     private val closed = AtomicBoolean(false)
 
     /**
@@ -241,6 +245,32 @@ internal class SyncEngineImpl<T : SyncableEntity>(
                 throw cancellation
             }
         }
+    }
+
+    override suspend fun resolveConflict(entity: SyncableEntity): SyncResult {
+        if (closed.get()) return closedFailure()
+        return try {
+            syncMutex.withLock { settleConflict(entity) }
+        } catch (throwable: Throwable) {
+            currentCoroutineContext().ensureActive() // the caller was cancelled: rethrow that
+            SyncResult.Failure(SyncError.StorageError(throwable))
+        }
+    }
+
+    /** Only called with [syncMutex] held, which guards the version maps. */
+    private suspend fun settleConflict(entity: SyncableEntity): SyncResult {
+        val unresolved = SyncResult.Failure(SyncError.ConflictUnresolvable(entity.id))
+        val remoteVersion = conflictingVersions[entity.id] ?: return unresolved
+        val local = store?.getByIds(listOf(entity.id))?.get(entity.id) ?: return unresolved
+        // SyncEngine is not generic, so the type can only be checked here.
+        require(entity.javaClass == local.javaClass) {
+            "expected ${local.javaClass.simpleName}, was ${entity.javaClass.simpleName}"
+        }
+        @Suppress("UNCHECKED_CAST")
+        if (!store.applyIfUnchanged(entity as T, SyncState.PENDING, local.lastModified)) return unresolved
+        conflictingVersions.remove(entity.id)
+        pulledVersions[entity.id] = remoteVersion
+        return SyncResult.Success(syncedCount = 0, conflictCount = 1)
     }
 
     /**
@@ -478,6 +508,7 @@ internal class SyncEngineImpl<T : SyncableEntity>(
             when (val decision = settle(store, entity, localEntities[entity.id], localMetas[entity.id])) {
                 is Reconciliation.Unresolvable -> {
                     store.markSyncState(entity.id, SyncState.CONFLICT)
+                    conflictingVersions[entity.id] = entity.version()
                     conflictErrors += SyncError.ConflictUnresolvable(entity.id)
                     watermarkCeiling = minOf(watermarkCeiling, entity.lastModified)
                 }
@@ -486,6 +517,7 @@ internal class SyncEngineImpl<T : SyncableEntity>(
                     if (decision is Reconciliation.Apply) downloaded++
                     if (decision is Reconciliation.Resolved) resolved++
                     pulledVersions[entity.id] = entity.version()
+                    conflictingVersions.remove(entity.id)
                     maxSeen = maxOf(maxSeen, plausibleWatermark(entity.lastModified))
                 }
             }
@@ -639,6 +671,7 @@ internal class SyncEngineImpl<T : SyncableEntity>(
             store.hardDelete(confirmed)
             pushedVersions.keys.removeAll(confirmed.toSet())
             pulledVersions.keys.removeAll(confirmed.toSet())
+            conflictingVersions.keys.removeAll(confirmed.toSet())
         }
         for ((id, result) in stillDeleted) {
             if (result is NetworkResult.Success) {

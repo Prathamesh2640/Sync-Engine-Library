@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ## [Unreleased]
 
 ### Added
+- `SyncEngine.resolveConflict(entity)` settles an entity left in `CONFLICT` with a version you choose.
+  Previously, enqueuing a merged version only led to the same conflict on the next run. It has a default
+  implementation, so existing `SyncEngine` fakes keep compiling.
 - `SyncEngineConfig.pushOnPullFailure` (default `false`), for push-only use. See "Changed".
 
 ### Changed

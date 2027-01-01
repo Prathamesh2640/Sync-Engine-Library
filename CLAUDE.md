@@ -110,6 +110,8 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
 - A remote version counts as already known only if both `lastModified` and content hash match
   (`SyncEngineImpl.Version`). Timestamp alone would discard another device's merge; the price is that a server altering
   a pushed entity causes a resolver call.
+- `SyncEngine.resolveConflict` settles a `CONFLICT` by recording the conflicting remote version as pulled. A new
+  method on `SyncEngine` needs a default body, or host fakes stop compiling.
 - Errors in a result are ordered with conflicts last, because `SyncWorker` does not retry a conflict.
 - Cancelling the caller of `triggerSync()` cancels the run; the lock is released only when the run has
   actually ended.

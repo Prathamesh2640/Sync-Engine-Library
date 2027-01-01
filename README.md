@@ -181,6 +181,18 @@ val lastWriteWins = ConflictResolver<Note> { local, remote ->
 
 Pass a resolver to `SyncEngine.create(..., resolver = ...)` to enable two-way sync; without one, a conflict leaves the entity `CONFLICT` and reports `SyncError.ConflictUnresolvable`. Server-Wins and custom-merge variants are demonstrated in the sample app.
 
+To settle such a conflict yourself, for example after asking the user, fetch the current remote version, build the merged entity with a new `lastModified`, and pass it to the engine. `store.enqueue` alone is not enough: the next run would report the same conflict again.
+
+```kotlin
+when (val outcome = engine.resolveConflict(merged)) {
+    is SyncResult.Success -> engine.triggerSync()   // pushes `merged`
+    is SyncResult.Failure -> show(outcome.error)    // nothing was written
+    is SyncResult.PartialFailure -> Unit            // never returned here
+}
+```
+
+Conflicts are remembered in memory only, so after a process restart run `triggerSync()` once before calling `resolveConflict`. If the remote changes again before the push, that is a new conflict.
+
 The engine recognises its own pushes when the server returns them, but only within one process. After a restart, an entity you've edited again can meet an earlier version it had already pushed or pulled as `remote`. The Last-Write-Wins resolver above handles that correctly; Server-Wins would discard the newer edit.
 
 **Local storage.** Always pass a `LocalSyncStore`. It holds the queue of local changes, so an engine created without one has nothing to sync:
