@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   that this one had not seen. The run returns `Failure` and local changes stay queued. If your server has
   no working `pull`, return `NetworkResult.Success(emptyList())` from it, or set `pushOnPullFailure = true`
   to keep the old behaviour.
+- A background job from `WorkManagerSyncScheduler` now repeats the sync while pending entities remain and
+  their number keeps falling, at most 20 times. Previously it pushed one batch per interval.
 
 ## [0.3.0] - 2026-12-24
 

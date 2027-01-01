@@ -240,6 +240,8 @@ val scheduler = WorkManagerSyncScheduler(context, engineProvider = { engine })
 scheduler.schedulePeriodicSync()   // every 15 min (WorkManager's floor) by default, when online
 ```
 
+One `triggerSync()` pushes at most `batchSize` entities. A background job repeats it while pending entities remain and their number keeps falling, at most 20 times, and leaves failures to WorkManager's backoff.
+
 Create the engine and the scheduler in `Application.onCreate`. WorkManager can start your process without opening any screen, and a run that finds no registered engine fails without syncing.
 
 `intervalMinutes`, `networkRequirement` (`SyncNetworkRequirement`), and `backoffPolicy`/`backoffDelayMillis` (`SyncBackoffPolicy`) are all configurable — library-owned enums, no `androidx.work` type leaks into your code. More than one engine can run in the same process: give each scheduler its own `engineKey` and they schedule independently with no WorkManager unique-work-name collision.

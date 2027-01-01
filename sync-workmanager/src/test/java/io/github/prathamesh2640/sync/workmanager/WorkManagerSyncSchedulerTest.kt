@@ -47,6 +47,28 @@ class WorkManagerSyncSchedulerTest {
         override fun close() = Unit
     }
 
+    /** Reports the next of [pendingAfterRun] after each run, then repeats the last one. */
+    private class BacklogEngine(
+        private val pendingAfterRun: List<Int>,
+        private val result: SyncResult = SyncResult.Success(syncedCount = 1, conflictCount = 0),
+    ) : SyncEngine {
+        var runs = 0
+            private set
+        override val syncState: StateFlow<SyncState> = MutableStateFlow(SyncState.PENDING)
+        override val stats = MutableStateFlow(SyncStats.INITIAL)
+        override suspend fun triggerSync(): SyncResult {
+            val pending = pendingAfterRun.getOrElse(runs++) { pendingAfterRun.last() }
+            stats.value = SyncStats.INITIAL.copy(pending = pending)
+            return result
+        }
+        override fun close() = Unit
+    }
+
+    private suspend fun runWorker(engine: SyncEngine): ListenableWorker.Result {
+        SyncEngineRegistry.register(SyncWorker.DEFAULT_ENGINE_KEY) { engine }
+        return defaultKeyedWorker().build().doWork()
+    }
+
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
@@ -71,6 +93,38 @@ class WorkManagerSyncSchedulerTest {
 
         assertTrue("engine should have been triggered", engine.triggered)
         assertEquals(ListenableWorker.Result.success(), result)
+    }
+
+    @Test
+    fun worker_runs_until_the_backlog_is_sent() = runTest {
+        val engine = BacklogEngine(listOf(100, 50, 0))
+
+        assertEquals(ListenableWorker.Result.success(), runWorker(engine))
+        assertEquals(3, engine.runs)
+    }
+
+    @Test
+    fun worker_stops_when_the_backlog_no_longer_shrinks() = runTest {
+        val engine = BacklogEngine(listOf(100, 50, 50))
+
+        assertEquals(ListenableWorker.Result.success(), runWorker(engine))
+        assertEquals(3, engine.runs)
+    }
+
+    @Test
+    fun worker_caps_the_runs_of_one_job() = runTest {
+        val engine = BacklogEngine((1000 downTo 1).toList())
+
+        assertEquals(ListenableWorker.Result.success(), runWorker(engine))
+        assertEquals(SyncWorker.MAX_RUNS, engine.runs)
+    }
+
+    @Test
+    fun worker_leaves_a_retryable_error_to_backoff_even_with_work_pending() = runTest {
+        val engine = BacklogEngine(listOf(100, 50), SyncResult.PartialFailure(1, 1, listOf(SyncError.HttpError(500))))
+
+        assertEquals(ListenableWorker.Result.retry(), runWorker(engine))
+        assertEquals(1, engine.runs)
     }
 
     @Test
