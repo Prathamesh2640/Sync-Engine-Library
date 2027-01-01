@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+- `SyncEngineConfig.pushOnPullFailure` (default `false`), for push-only use. See "Changed".
+
+### Changed
+- **Default behaviour change:** when the pull fails, `triggerSync()` no longer pushes edits or confirms
+  deletions in that run. Previously it did, so a local edit could overwrite a change from another device
+  that this one had not seen. The run returns `Failure` and local changes stay queued. If your server has
+  no working `pull`, return `NetworkResult.Success(emptyList())` from it, or set `pushOnPullFailure = true`
+  to keep the old behaviour.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

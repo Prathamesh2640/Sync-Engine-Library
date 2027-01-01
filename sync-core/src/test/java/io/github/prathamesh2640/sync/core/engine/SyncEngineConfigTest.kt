@@ -19,6 +19,7 @@ class SyncEngineConfigTest {
         assertEquals(SyncEngineConfig.DEFAULT_MAX_RETRIES, config.maxRetries)
         assertEquals(SyncEngineConfig.DEFAULT_TOMBSTONE_RETENTION_DAYS, config.tombstoneRetentionDays)
         assertEquals(LogLevel.NONE, config.logLevel)
+        assertEquals(false, config.pushOnPullFailure)
     }
 
     @Test

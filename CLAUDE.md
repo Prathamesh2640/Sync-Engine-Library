@@ -102,6 +102,8 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
   returning `Success(0, 0)`, not queued or rejected.
 - Batch pushes are per-item (`push([one])` per entity), so one item's failure produces
   `SyncResult.PartialFailure` rather than aborting the batch.
+- A failed pull skips push and delete confirmation for that run, unless `pushOnPullFailure` is set: a push made
+  without seeing the remote could overwrite another device's change.
 - Retries: connectivity errors and transient HTTP codes (401/408/425/429/502/503/504) never count towards
   `maxRetries`. A new engine instance returns `FAILED` rows to `PENDING` (`requeueFailed`). A tombstone is
   marked `FAILED`, so purgeable, only when the server refuses it; never make an outage purge a deletion.

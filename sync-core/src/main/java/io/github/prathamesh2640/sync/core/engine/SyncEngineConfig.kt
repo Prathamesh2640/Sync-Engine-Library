@@ -45,6 +45,10 @@ package io.github.prathamesh2640.sync.core.engine
  *   Must be `>= 0`.
  * @property maxConcurrentPushes upper bound on simultaneous in-flight pushes
  *   within one batch (SEC-11 hardening). Must be `> 0`.
+ * @property pushOnPullFailure whether to push edits and confirm deletions even when this run's
+ *   pull failed. `false` by default: without a pull the engine cannot see that another device
+ *   changed the same entity, so a push could overwrite that change. Set it to `true` only for
+ *   push-only use, where the server has no working pull or losing remote changes is acceptable.
  * @property logLevel diagnostic logging verbosity. See [LogLevel].
  */
 public class SyncEngineConfig internal constructor(
@@ -53,6 +57,7 @@ public class SyncEngineConfig internal constructor(
     public val tombstoneRetentionDays: Int,
     public val maxConcurrentPushes: Int,
     public val logLevel: LogLevel,
+    public val pushOnPullFailure: Boolean,
 ) {
 
     /**
@@ -74,6 +79,9 @@ public class SyncEngineConfig internal constructor(
 
         /** @see SyncEngineConfig.maxConcurrentPushes */
         public var maxConcurrentPushes: Int = DEFAULT_MAX_CONCURRENT_PUSHES
+
+        /** @see SyncEngineConfig.pushOnPullFailure */
+        public var pushOnPullFailure: Boolean = false
 
         /**
          * Validate the current values and build an immutable [SyncEngineConfig].
@@ -98,6 +106,7 @@ public class SyncEngineConfig internal constructor(
                 tombstoneRetentionDays = tombstoneRetentionDays,
                 maxConcurrentPushes = maxConcurrentPushes,
                 logLevel = logLevel,
+                pushOnPullFailure = pushOnPullFailure,
             )
         }
     }

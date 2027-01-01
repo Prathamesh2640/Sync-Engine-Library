@@ -51,7 +51,9 @@ import java.util.concurrent.atomic.AtomicLong
  *    entity is applied and marked `SYNCED`; when a locally-pending entity also
  *    changed remotely the [ConflictResolver] picks the winner, which is persisted
  *    `PENDING` so the push phase sends it back so both sides converge; a conflict
- *    with no resolver leaves the entity `CONFLICT`.
+ *    with no resolver leaves the entity `CONFLICT`. If the pull itself fails, steps 2
+ *    and 3 are skipped unless [SyncEngineConfig.pushOnPullFailure] is set: local
+ *    changes sent without it could overwrite remote ones.
  * 2. **Pushes** the next batch (see [nextBatch]), read fresh from the
  *    [LocalSyncStore] when one is configured and from the in-memory [SyncQueue]
  *    otherwise. Each entity goes through the injected [SyncNetworkAdapter], at
@@ -273,10 +275,14 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         // Pull first so conflicts are detected while the local copy is still
         // PENDING; resolved winners are re-queued PENDING and pushed below.
         val pull = if (store != null) pullPhase() else PullOutcome.EMPTY
-        val push = pushPhase()
+        // Without a pull, another device's change to the same entity would go unseen and be
+        // overwritten, so local changes wait for the next run.
+        val send = !pull.failed || config.pushOnPullFailure
+        if (!send) log(LogLevel.INFO) { "pull failed: push and delete skipped" }
+        val push = if (send) pushPhase() else PushOutcome(syncedCount = 0, errors = emptyList())
         var deleteErrors = emptyList<SyncError>()
         if (store != null) {
-            deleteErrors = confirmDeletions(store)
+            if (send) deleteErrors = confirmDeletions(store)
             store.purgeExpiredTombstones(config.tombstoneRetentionDays)
         }
 
@@ -409,6 +415,8 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         val downloadedCount: Int,
         val conflictCount: Int,
         val errors: List<SyncError>,
+        /** The remote could not be read at all, as opposed to read with unresolved conflicts. */
+        val failed: Boolean = false,
     ) {
         companion object {
             val EMPTY = PullOutcome(downloadedCount = 0, conflictCount = 0, errors = emptyList())
@@ -434,7 +442,12 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         val since = pullSince.get()
         val remote = when (val result = callAdapter { adapter.pull(since) }) {
             is NetworkResult.Success -> result.data
-            else -> return PullOutcome(downloadedCount = 0, conflictCount = 0, errors = listOf(result.toSyncError()))
+            else -> return PullOutcome(
+                downloadedCount = 0,
+                conflictCount = 0,
+                errors = listOf(result.toSyncError()),
+                failed = true,
+            )
         }
         if (remote.isEmpty()) return PullOutcome.EMPTY
 

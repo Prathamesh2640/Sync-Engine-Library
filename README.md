@@ -159,6 +159,8 @@ Creating or updating a row isn't enough by itself — call `store.enqueue(entity
 val adapter = RetrofitSyncAdapter<Note>(pushCall = api::push, pullCall = api::pull, deleteCall = api::delete)
 ```
 
+Every run pulls before it pushes. If the pull fails, nothing is pushed or deleted remotely in that run, because the engine could not tell whether another device changed the same entity; local changes stay queued for the next run. For push-only use, return `NetworkResult.Success(emptyList())` from `pull`, or set `SyncEngineConfig { pushOnPullFailure = true }` to send local changes even when the pull failed.
+
 Your backend should follow three rules:
 
 - **Filter `pull(since)` by when the server received a change, not by the entity's `lastModified`.** Otherwise an edit another device made offline and uploaded late can be skipped for good, especially with a persisted watermark. Allow a margin for clock differences between devices and server, because `since` comes from entity timestamps. Returning an entity twice is harmless.

@@ -60,6 +60,10 @@ public interface SyncEngine : Closeable {
     /**
      * Run a sync now and suspend until it completes.
      *
+     * A run pulls first. If that fails, nothing is pushed or deleted remotely and the
+     * run returns [SyncResult.Failure]; local changes stay queued for the next run. See
+     * [SyncEngineConfig.pushOnPullFailure] to change that.
+     *
      * Safe to call from any dispatcher. Does not throw — every outcome is
      * returned as a [SyncResult]. Calling this on a closed engine returns
      * [SyncResult.Failure].

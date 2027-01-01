@@ -334,26 +334,42 @@ class SyncEngineImplPullTest {
         assertEquals(setOf("d1", "d2", "d3"), adapter.deleted.toSet())
     }
 
+    /** Pull always fails; push and delete succeed and are recorded by [FakeAdapter]. */
+    private class PullDownAdapter(private val other: FakeAdapter = FakeAdapter()) : SyncNetworkAdapter<Note> by other {
+        val pushedIds get() = other.pushedIds
+        val deleted get() = other.deleted
+        override suspend fun pull(since: Long): NetworkResult<List<Note>> = NetworkResult.HttpError(503, "down")
+    }
+
     @Test
-    fun `a pull failure with a good push is a partial failure`() = runTest {
-        val store = FakeStore(listOf(seeded("a", state = SyncState.PENDING)))
-        val adapter = object : SyncNetworkAdapter<Note> {
-            override suspend fun push(payload: List<Note>) = NetworkResult.Success(Unit)
-            override suspend fun pull(since: Long): NetworkResult<List<Note>> = NetworkResult.HttpError(503, "down")
-            override suspend fun delete(ids: List<String>) = NetworkResult.Success(Unit)
-        }
+    fun `a pull failure skips push and delete, and keeps both queued`() = runTest {
+        val store = FakeStore(listOf(seeded("a"), seeded("d", deleted = true)))
+        val adapter = PullDownAdapter()
+
+        val result = engine(store, adapter, scheduler = testScheduler).triggerSync()
+
+        assertEquals(SyncResult.Failure(SyncError.HttpError(503)), result)
+        assertTrue(adapter.pushedIds.isEmpty())
+        assertTrue(adapter.deleted.isEmpty())
+        assertEquals(SyncState.PENDING, store.metadata["a"]?.syncState)
+        assertEquals(SyncMetadata(SyncState.PENDING, isDeleted = true), store.metadata["d"])
+    }
+
+    @Test
+    fun `pushOnPullFailure sends local changes anyway and reports a partial failure`() = runTest {
+        val store = FakeStore(listOf(seeded("a"), seeded("d", deleted = true)))
+        val adapter = PullDownAdapter()
         val e = SyncEngineImpl(
             adapter,
-            SyncEngineConfig {},
+            SyncEngineConfig { pushOnPullFailure = true },
             UnconfinedTestDispatcher(testScheduler),
             store = store,
         )
 
         val result = e.triggerSync()
 
-        assertTrue("expected PartialFailure but was $result", result is SyncResult.PartialFailure)
-        result as SyncResult.PartialFailure
-        assertEquals(1, result.syncedCount)
-        assertEquals(SyncError.HttpError(503), result.errors.single())
+        assertEquals(SyncResult.PartialFailure(1, 1, listOf(SyncError.HttpError(503))), result)
+        assertEquals(listOf("a"), adapter.pushedIds)
+        assertEquals(listOf("d"), adapter.deleted)
     }
 }
