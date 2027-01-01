@@ -114,12 +114,13 @@ class SyncEngineImplStoreTest {
             NetworkResult.Success(Unit)
     }
 
+    /** Refuses every push and deletion; the pull works, so the run gets as far as pushing. */
     private class HttpErrorAdapter(private val code: Int) : SyncNetworkAdapter<Note> {
         override suspend fun push(payload: List<Note>): NetworkResult<Unit> =
             NetworkResult.HttpError(code, "boom")
 
         override suspend fun pull(since: Long): NetworkResult<List<Note>> =
-            NetworkResult.HttpError(code, "boom")
+            NetworkResult.Success(emptyList())
 
         override suspend fun delete(ids: List<String>): NetworkResult<Unit> =
             NetworkResult.HttpError(code, "boom")

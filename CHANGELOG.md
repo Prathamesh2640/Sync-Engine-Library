@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+- `SyncEngine.resolveConflict(entity)` settles an entity left in `CONFLICT` with a version you choose.
+  Previously, enqueuing a merged version only led to the same conflict on the next run. It has a default
+  implementation, so existing `SyncEngine` fakes keep compiling.
+- `SyncEngineConfig.pushOnPullFailure` (default `false`), for push-only use. See "Changed".
+
+### Changed
+- **Default behaviour change:** when the pull fails, `triggerSync()` no longer pushes edits or confirms
+  deletions in that run. Previously it did, so a local edit could overwrite a change from another device
+  that this one had not seen. The run returns `Failure` and local changes stay queued. If your server has
+  no working `pull`, return `NetworkResult.Success(emptyList())` from it, or set `pushOnPullFailure = true`
+  to keep the old behaviour.
+- A background job from `WorkManagerSyncScheduler` now repeats the sync while pending entities remain and
+  their number keeps falling, at most 20 times. Previously it pushed one batch per interval.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

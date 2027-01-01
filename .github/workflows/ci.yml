@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its running build; builds of main always finish.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -25,16 +30,10 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Run unit tests (all modules)
-        run: ./gradlew test
-
-      - name: Assemble debug (libraries + sample-app)
-        run: ./gradlew assembleDebug
-
       # module-guide: the sample app must build in release mode (minification
       # on) in CI to catch consumer-rules.pro / R8 issues early.
-      - name: Assemble sample-app release (R8/ProGuard check)
-        run: ./gradlew :sample-app:assembleRelease
+      - name: Unit tests, debug builds and sample-app release (R8 check)
+        run: ./gradlew test assembleDebug :sample-app:assembleRelease
 
       - name: Upload test reports
         if: always()

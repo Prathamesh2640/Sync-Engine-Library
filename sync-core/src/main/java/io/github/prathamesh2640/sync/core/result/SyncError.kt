@@ -36,7 +36,8 @@ public sealed class SyncError {
      * A conflict between the local and remote versions of an entity could not be
      * resolved (for example, the host app's [io.github.prathamesh2640.sync.core.adapter.ConflictResolver]
      * threw or declined to pick a winner). The entity is left in the
-     * [io.github.prathamesh2640.sync.core.model.SyncState.CONFLICT] state for manual handling.
+     * [io.github.prathamesh2640.sync.core.model.SyncState.CONFLICT] state until the host settles it with
+     * [io.github.prathamesh2640.sync.core.engine.SyncEngine.resolveConflict].
      *
      * @property entityId the [io.github.prathamesh2640.sync.core.model.SyncableEntity.id]
      *   of the entity that could not be reconciled.

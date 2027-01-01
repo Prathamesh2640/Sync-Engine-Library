@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -51,7 +52,9 @@ import java.util.concurrent.atomic.AtomicLong
  *    entity is applied and marked `SYNCED`; when a locally-pending entity also
  *    changed remotely the [ConflictResolver] picks the winner, which is persisted
  *    `PENDING` so the push phase sends it back so both sides converge; a conflict
- *    with no resolver leaves the entity `CONFLICT`.
+ *    with no resolver leaves the entity `CONFLICT`. If the pull itself fails, steps 2
+ *    and 3 are skipped unless [SyncEngineConfig.pushOnPullFailure] is set: local
+ *    changes sent without it could overwrite remote ones.
  * 2. **Pushes** the next batch (see [nextBatch]), read fresh from the
  *    [LocalSyncStore] when one is configured and from the in-memory [SyncQueue]
  *    otherwise. Each entity goes through the injected [SyncNetworkAdapter], at
@@ -161,6 +164,9 @@ internal class SyncEngineImpl<T : SyncableEntity>(
     /** The last version reconciled by a pull per id, so a re-delivery is recognised. */
     private val pulledVersions = HashMap<String, Version>()
 
+    /** The remote version behind each unresolved conflict, until [resolveConflict] or a later pull settles it. */
+    private val conflictingVersions = HashMap<String, Version>()
+
     private val closed = AtomicBoolean(false)
 
     /**
@@ -241,6 +247,32 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         }
     }
 
+    override suspend fun resolveConflict(entity: SyncableEntity): SyncResult {
+        if (closed.get()) return closedFailure()
+        return try {
+            syncMutex.withLock { settleConflict(entity) }
+        } catch (throwable: Throwable) {
+            currentCoroutineContext().ensureActive() // the caller was cancelled: rethrow that
+            SyncResult.Failure(SyncError.StorageError(throwable))
+        }
+    }
+
+    /** Only called with [syncMutex] held, which guards the version maps. */
+    private suspend fun settleConflict(entity: SyncableEntity): SyncResult {
+        val unresolved = SyncResult.Failure(SyncError.ConflictUnresolvable(entity.id))
+        val remoteVersion = conflictingVersions[entity.id] ?: return unresolved
+        val local = store?.getByIds(listOf(entity.id))?.get(entity.id) ?: return unresolved
+        // SyncEngine is not generic, so the type can only be checked here.
+        require(entity.javaClass == local.javaClass) {
+            "expected ${local.javaClass.simpleName}, was ${entity.javaClass.simpleName}"
+        }
+        @Suppress("UNCHECKED_CAST")
+        if (!store.applyIfUnchanged(entity as T, SyncState.PENDING, local.lastModified)) return unresolved
+        conflictingVersions.remove(entity.id)
+        pulledVersions[entity.id] = remoteVersion
+        return SyncResult.Success(syncedCount = 0, conflictCount = 1)
+    }
+
     /**
      * SEC-12: the store/adapter contracts forbid throwing, but defend the boundary — a
      * misbehaving collaborator must not crash the host app. The machine is settled
@@ -273,10 +305,14 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         // Pull first so conflicts are detected while the local copy is still
         // PENDING; resolved winners are re-queued PENDING and pushed below.
         val pull = if (store != null) pullPhase() else PullOutcome.EMPTY
-        val push = pushPhase()
+        // Without a pull, another device's change to the same entity would go unseen and be
+        // overwritten, so local changes wait for the next run.
+        val send = !pull.failed || config.pushOnPullFailure
+        if (!send) log(LogLevel.INFO) { "pull failed: push and delete skipped" }
+        val push = if (send) pushPhase() else PushOutcome(syncedCount = 0, errors = emptyList())
         var deleteErrors = emptyList<SyncError>()
         if (store != null) {
-            deleteErrors = confirmDeletions(store)
+            if (send) deleteErrors = confirmDeletions(store)
             store.purgeExpiredTombstones(config.tombstoneRetentionDays)
         }
 
@@ -409,6 +445,8 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         val downloadedCount: Int,
         val conflictCount: Int,
         val errors: List<SyncError>,
+        /** The remote could not be read at all, as opposed to read with unresolved conflicts. */
+        val failed: Boolean = false,
     ) {
         companion object {
             val EMPTY = PullOutcome(downloadedCount = 0, conflictCount = 0, errors = emptyList())
@@ -434,7 +472,12 @@ internal class SyncEngineImpl<T : SyncableEntity>(
         val since = pullSince.get()
         val remote = when (val result = callAdapter { adapter.pull(since) }) {
             is NetworkResult.Success -> result.data
-            else -> return PullOutcome(downloadedCount = 0, conflictCount = 0, errors = listOf(result.toSyncError()))
+            else -> return PullOutcome(
+                downloadedCount = 0,
+                conflictCount = 0,
+                errors = listOf(result.toSyncError()),
+                failed = true,
+            )
         }
         if (remote.isEmpty()) return PullOutcome.EMPTY
 
@@ -465,6 +508,7 @@ internal class SyncEngineImpl<T : SyncableEntity>(
             when (val decision = settle(store, entity, localEntities[entity.id], localMetas[entity.id])) {
                 is Reconciliation.Unresolvable -> {
                     store.markSyncState(entity.id, SyncState.CONFLICT)
+                    conflictingVersions[entity.id] = entity.version()
                     conflictErrors += SyncError.ConflictUnresolvable(entity.id)
                     watermarkCeiling = minOf(watermarkCeiling, entity.lastModified)
                 }
@@ -473,6 +517,7 @@ internal class SyncEngineImpl<T : SyncableEntity>(
                     if (decision is Reconciliation.Apply) downloaded++
                     if (decision is Reconciliation.Resolved) resolved++
                     pulledVersions[entity.id] = entity.version()
+                    conflictingVersions.remove(entity.id)
                     maxSeen = maxOf(maxSeen, plausibleWatermark(entity.lastModified))
                 }
             }
@@ -626,6 +671,7 @@ internal class SyncEngineImpl<T : SyncableEntity>(
             store.hardDelete(confirmed)
             pushedVersions.keys.removeAll(confirmed.toSet())
             pulledVersions.keys.removeAll(confirmed.toSet())
+            conflictingVersions.keys.removeAll(confirmed.toSet())
         }
         for ((id, result) in stillDeleted) {
             if (result is NetworkResult.Success) {

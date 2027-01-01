@@ -6,6 +6,7 @@ import io.github.prathamesh2640.sync.core.internal.SyncEngineImpl
 import io.github.prathamesh2640.sync.core.model.SyncState
 import io.github.prathamesh2640.sync.core.model.SyncStats
 import io.github.prathamesh2640.sync.core.model.SyncableEntity
+import io.github.prathamesh2640.sync.core.result.SyncError
 import io.github.prathamesh2640.sync.core.result.SyncResult
 import io.github.prathamesh2640.sync.core.store.LocalSyncStore
 import kotlinx.coroutines.flow.StateFlow
@@ -60,6 +61,10 @@ public interface SyncEngine : Closeable {
     /**
      * Run a sync now and suspend until it completes.
      *
+     * A run pulls first. If that fails, nothing is pushed or deleted remotely and the
+     * run returns [SyncResult.Failure]; local changes stay queued for the next run. See
+     * [SyncEngineConfig.pushOnPullFailure] to change that.
+     *
      * Safe to call from any dispatcher. Does not throw — every outcome is
      * returned as a [SyncResult]. Calling this on a closed engine returns
      * [SyncResult.Failure].
@@ -67,6 +72,37 @@ public interface SyncEngine : Closeable {
      * @return the outcome of the run.
      */
     public suspend fun triggerSync(): SyncResult
+
+    /**
+     * Settle an unresolved conflict with [entity], the version the host or user chose.
+     *
+     * For an entity reported as [SyncError.ConflictUnresolvable]. Calling
+     * [LocalSyncStore.enqueue] is not enough there: the remote version is still unseen as
+     * far as the engine knows, so the next run reports the same conflict again. This
+     * persists [entity], queues it, and records the remote version that caused the conflict
+     * as seen, so that the next [triggerSync] pushes [entity] over it. If the remote has
+     * changed again by then, that is a new conflict.
+     *
+     * Build [entity] from the current remote version, and give it a new
+     * [SyncableEntity.lastModified]. It must have the type this engine syncs.
+     *
+     * Conflicts are remembered in memory only. After a process restart, run [triggerSync]
+     * once before resolving, and push the resolution before the process ends, or the
+     * conflict is reported again. Suspends while a run is in progress, so do not call it
+     * from an adapter or a store.
+     *
+     * The default implementation only reports failure, so that other implementations of this
+     * interface (test fakes, for example) keep compiling.
+     *
+     * @param entity the resolved version, with the id of the entity in conflict.
+     * @return [SyncResult.Success] with a `conflictCount` of 1 once [entity] is queued, or
+     *   [SyncResult.Failure] with nothing written: [SyncError.ConflictUnresolvable] if this
+     *   engine knows of no conflict for that id or the local row was deleted or edited
+     *   during the call, [SyncError.StorageError] if the store failed, the type is wrong or
+     *   the engine is closed.
+     */
+    public suspend fun resolveConflict(entity: SyncableEntity): SyncResult =
+        SyncResult.Failure(SyncError.StorageError(UnsupportedOperationException("resolveConflict is not implemented")))
 
     /**
      * Cancel the engine's coroutine scope and release its resources.
@@ -119,7 +155,7 @@ public interface SyncEngine : Closeable {
          *   when a locally-pending entity also changed on the remote. Requires
          *   [store] (there is nothing to pull into without one). When omitted, a
          *   detected conflict leaves the entity in [SyncState.CONFLICT] and is
-         *   reported as [io.github.prathamesh2640.sync.core.result.SyncError.ConflictUnresolvable].
+         *   reported as [SyncError.ConflictUnresolvable]; settle it with [resolveConflict].
          * @return a new engine. Remember to [close] it (or use `use { }`) to
          *   release its coroutine scope.
          */

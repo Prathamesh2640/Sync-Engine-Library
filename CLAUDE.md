@@ -26,12 +26,12 @@ Run a single test class from the CLI with `--tests`, e.g.
 `./gradlew :sync-core:test --tests "*.SyncStateTest"`.
 
 There are **no instrumented tests** (`androidTest`) — by design. `:sync-storage-room`'s Room adapter and
-`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (209 tests)
+`:sync-workmanager`'s scheduler are tested via **Robolectric** on the JVM, so the full suite (217 tests)
 runs with no emulator, in `./gradlew test`. Don't add `androidTest` sources unless a future change
 genuinely requires a real device/emulator.
 
-CI (`.github/workflows/ci.yml`) runs, in order: `test` → `assembleDebug` →
-`:sample-app:assembleRelease`. Match that locally before considering a change done.
+CI (`.github/workflows/ci.yml`) runs `./gradlew test assembleDebug :sample-app:assembleRelease` in one
+invocation. Match that locally before considering a change done.
 
 ## Module architecture
 
@@ -102,12 +102,16 @@ Package root for all modules: `io.github.prathamesh2640.sync.*` (e.g.
   returning `Success(0, 0)`, not queued or rejected.
 - Batch pushes are per-item (`push([one])` per entity), so one item's failure produces
   `SyncResult.PartialFailure` rather than aborting the batch.
+- A failed pull skips push and delete confirmation for that run, unless `pushOnPullFailure` is set: a push made
+  without seeing the remote could overwrite another device's change.
 - Retries: connectivity errors and transient HTTP codes (401/408/425/429/502/503/504) never count towards
   `maxRetries`. A new engine instance returns `FAILED` rows to `PENDING` (`requeueFailed`). A tombstone is
   marked `FAILED`, so purgeable, only when the server refuses it; never make an outage purge a deletion.
 - A remote version counts as already known only if both `lastModified` and content hash match
   (`SyncEngineImpl.Version`). Timestamp alone would discard another device's merge; the price is that a server altering
   a pushed entity causes a resolver call.
+- `SyncEngine.resolveConflict` settles a `CONFLICT` by recording the conflicting remote version as pulled. A new
+  method on `SyncEngine` needs a default body, or host fakes stop compiling.
 - Errors in a result are ordered with conflicts last, because `SyncWorker` does not retry a conflict.
 - Cancelling the caller of `triggerSync()` cancels the run; the lock is released only when the run has
   actually ended.

@@ -7,7 +7,7 @@ import io.github.prathamesh2640.sync.core.result.SyncError
 import io.github.prathamesh2640.sync.core.result.SyncResult
 
 /**
- * The background job that runs one sync.
+ * The background job that syncs until the pending backlog is sent.
  *
  * Internal by design (module-guide): host apps schedule sync through
  * [WorkManagerSyncScheduler] and never reference or subclass this worker. Its
@@ -22,6 +22,11 @@ import io.github.prathamesh2640.sync.core.result.SyncResult
  *   (the entity sits in `CONFLICT` until the host resolves it) that retrying cannot
  *   fix, so that case maps to [Result.success] instead of retrying forever on
  *   backoff. The conflict is still visible via `SyncEngine.stats`/`syncState`.
+ *
+ * One engine run pushes at most one batch, so a run that ends in success is repeated while
+ * entities are still pending and their number keeps falling, up to [MAX_RUNS] times. A run
+ * with an error worth retrying ends the job at once: repeating it here would use up the
+ * engine's retries without any backoff.
  *
  * If no engine is registered for the run's key (e.g. the app process was
  * recreated without re-registering), it returns [Result.failure] rather than
@@ -39,16 +44,26 @@ internal class SyncWorker(
     override suspend fun doWork(): Result {
         val key = inputData.getString(KEY_ENGINE_KEY) ?: DEFAULT_ENGINE_KEY
         val engine = SyncEngineRegistry.acquire(key) ?: return Result.failure()
-        return when (val result = engine.triggerSync()) {
-            is SyncResult.Success -> Result.success()
-            is SyncResult.Failure ->
-                if (result.error is SyncError.ConflictUnresolvable) Result.success() else Result.retry()
-            is SyncResult.PartialFailure ->
-                if (result.errors.all { it is SyncError.ConflictUnresolvable }) Result.success() else Result.retry()
+        var pending = Int.MAX_VALUE
+        repeat(MAX_RUNS) {
+            if (engine.triggerSync().needsRetry()) return Result.retry()
+            val left = engine.stats.value.pending
+            if (left == 0 || left >= pending) return Result.success()
+            pending = left
         }
+        return Result.success() // the next scheduled job takes the rest
+    }
+
+    private fun SyncResult.needsRetry(): Boolean = when (this) {
+        is SyncResult.Success -> false
+        is SyncResult.Failure -> error !is SyncError.ConflictUnresolvable
+        is SyncResult.PartialFailure -> errors.any { it !is SyncError.ConflictUnresolvable }
     }
 
     companion object {
+        /** Most engine runs per job, so that a large backlog stays within WorkManager's 10-minute limit. */
+        const val MAX_RUNS: Int = 20
+
         /**
          * Unique-work-name prefix; the real unique name is scoped per engine key
          * via [uniqueWorkName] so more than one engine can be scheduled in the
